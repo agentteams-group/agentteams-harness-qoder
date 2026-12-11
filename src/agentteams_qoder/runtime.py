@@ -397,6 +397,12 @@ class Runtime:
                   "lock": asyncio.Lock(), "inputs": {}, "accepting": True}
         prompt_id = str(uuid.uuid5(uuid.NAMESPACE_URL, source["event_id"]))
         persisted = asyncio.Event()
+        feedback_model = (self.model["url"], self.model["api_key"], self.model["model"], "chat") if gateway["settings"] else None
+
+        def show_confirmed_supplement(entry):
+            if not entry["stop"] and entry["committed"] and entry["consumed"]:
+                display.continue_after(entry["source"]["event_id"], source["input"]["content"]["body"],
+                                       entry["text"], feedback_model)
 
         async def committed(key, rows):
             if key.get("subpath"):
@@ -424,6 +430,7 @@ class Runtime:
                     elif entry:
                         entry["committed"] = True
                         trace.input_committed(item["event_id"])
+                        show_confirmed_supplement(entry)
 
         async def resolve_model(_context):
             trace.model_start(_context)
@@ -464,7 +471,9 @@ class Runtime:
                 async for message in client.receive_messages():
                     await display.message(message)
                     if isinstance(message, UserMessage) and message.uuid in active["inputs"]:
-                        active["inputs"][message.uuid]["consumed"] = True
+                        entry = active["inputs"][message.uuid]
+                        entry["consumed"] = True
+                        show_confirmed_supplement(entry)
                     if isinstance(message, AssistantMessage):
                         trace.model_response(message)
                     if isinstance(message, ResultMessage):

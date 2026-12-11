@@ -1,5 +1,5 @@
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from qoder_agent_sdk import AssistantMessage, ThinkingBlock, StreamEvent, TextBlock
 
@@ -42,3 +42,25 @@ class DisplayTests(unittest.IsolatedAsyncioTestCase):
         await TurnDisplay(client, source).message(message)
         block = client.send_content.call_args.args[1]["org.agentteams.run"]["blocks"][0]
         self.assertEqual(block, {"type": "thinking", "content": "Synthetic reasoning", "isStreaming": False})
+
+    async def test_confirmed_supplement_uses_context_and_preserves_old_tool_segment(self):
+        client = Mock()
+        client.send_content.return_value = "$run-block"
+        display = TurnDisplay(client, {"room_id": "!room", "event_id": "$source"})
+        await display.tool("Read", "first")
+        model = ("https://gateway.test", "test-key", "test-model", "chat")
+        with patch("runtime_feedback.supplement_feedback", return_value="I’ll check the current path.") as generate:
+            display.continue_after("$supplement", "Count files", "Just give me the path", model)
+            display.continue_after("$supplement", "Count files", "Just give me the path", model)
+            await display.tool("Read", "first", result="old result")
+            await display.tool("Path", "next")
+            await display.close()
+        generate.assert_called_once()
+        self.assertEqual(generate.call_args.args[1]["latest_user_message"], "Just give me the path")
+        rows = [call.args[1] for call in client.send_content.call_args_list]
+        prior = next(row["m.new_content"] for row in rows if "m.new_content" in row)
+        self.assertNotIn("supplement_event_id", prior["org.agentteams.run"])
+        next_tool = next(row for row in rows if row["org.agentteams.run"]["blocks"][0].get("tool_call_id") == "next")
+        self.assertEqual(next_tool["org.agentteams.run"]["supplement_event_id"], "$supplement")
+        feedback, = [row for row in rows if row["org.agentteams.run"].get("supplement_ack")]
+        self.assertEqual(feedback["m.relates_to"]["m.in_reply_to"]["event_id"], "$supplement")

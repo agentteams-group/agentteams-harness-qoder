@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import json
+import logging
 import time
 
 
@@ -12,11 +13,44 @@ class TurnDisplay:
         self.events, self.calls, self.fragments = {}, {}, {}
         self.lock = asyncio.Lock()
         self.last_fragment = 0
+        self.segment = None
+        self.segments = {}
+        self.feedback_tasks = set()
+        self.accepted_supplements = set()
+
+    def continue_after(self, event_id, original, supplement, model):
+        if event_id in self.accepted_supplements:
+            return
+        self.accepted_supplements.add(event_id)
+        self.segment = event_id
+        if not model:
+            return
+        task = asyncio.create_task(self.feedback(event_id, original, supplement, model))
+        self.feedback_tasks.add(task)
+        task.add_done_callback(self.feedback_tasks.discard)
+
+    async def feedback(self, event_id, original, supplement, model):
+        from runtime_feedback import continuation_content, supplement_feedback
+
+        try:
+            text = await asyncio.to_thread(supplement_feedback, model, {
+                "original_request": original[:1800], "latest_user_message": supplement[:1800],
+                "tool_progress": [call["status"] for call in list(self.calls.values())[-4:]],
+            })
+            if text:
+                await asyncio.to_thread(self.client.send_content, self.source["room_id"],
+                    continuation_content(self.source["event_id"], event_id, text),
+                    "qoder:" + self.source["event_id"] + ":supplement:" + event_id)
+        except (OSError, ValueError, KeyError, RuntimeError):
+            logging.getLogger(__name__).warning("Matrix supplement feedback was unavailable")
 
     async def publish(self, key, blocks, body):
         async with self.lock:
             content = {"msgtype": "m.text", "body": body, "org.agentteams.progress_only": True,
                        "org.agentteams.run": {"version": "1", "run_id": self.source["event_id"], "blocks": blocks}}
+            segment = self.segments.setdefault(key, self.segment)
+            if segment:
+                content["org.agentteams.run"]["supplement_event_id"] = segment
             if self.source["event_id"].startswith("$"):
                 content["m.relates_to"] = {"m.in_reply_to": {"event_id": self.source["event_id"]}}
             digest = hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()
@@ -80,6 +114,7 @@ class TurnDisplay:
                         [{"type": "thinking", "content": self.fragments["text"], "isStreaming": True}], "正在思考")
 
     async def close(self, *, failed=False):
+        await asyncio.gather(*self.feedback_tasks)
         if self.fragments.get("text"):
             await self.publish("thinking:" + self.fragments.get("id", "last"),
                 [{"type": "thinking", "content": self.fragments["text"], "isStreaming": False}], "思考过程")
