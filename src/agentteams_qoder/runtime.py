@@ -371,12 +371,12 @@ class Runtime:
         if not sessions.usable(view, resume, self.store.digest(resume)):
             resume = None
         if not resume and not recovered and source["event_id"].startswith("$"):
-            from worker_matrix_raw import raw_room_history
+            from worker_matrix_raw import raw_room_history, room_history_context
             history = await asyncio.to_thread(raw_room_history, self.client, self.matrix,
                 self.config["member"]["matrixUserId"], source["room_id"], source["event_id"],
                 lambda room, raw: allowed(self.config, room, raw))
             if history:
-                text = "Earlier confirmed conversation:\n" + json.dumps(history, ensure_ascii=False) + "\n\nCurrent input:\n" + text
+                text = room_history_context(history, self.config["member"]["matrixUserId"]) + "Current input:\n" + text
         session_id = resume or str(uuid.uuid4())
         trace = NativeTrace(self.telemetry, role=self.role, source=source, identity=identity, session=session_id, context=context)
         native.trace = trace
