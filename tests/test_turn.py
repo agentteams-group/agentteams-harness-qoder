@@ -13,7 +13,7 @@ import os
 
 
 class TurnTests(unittest.IsolatedAsyncioTestCase):
-    async def run_turn(self, mode, *, tracing=False):
+    async def run_turn(self, mode, *, tracing=False, history=None):
         with tempfile.TemporaryDirectory() as directory:
             runtime = Runtime.__new__(Runtime)
             runtime.home, runtime.plugin = Path(directory), Path(os.environ["AT_SOURCE"]) / "plugins/teamharness"
@@ -79,7 +79,7 @@ class TurnTests(unittest.IsolatedAsyncioTestCase):
                     patch("agentteams_qoder.runtime.authentication", return_value=qodercli_auth()), \
                     patch("agentteams_qoder.runtime.instructions", return_value="fixture"), \
                     patch("agentteams_qoder.native.NativeTurn.admit"), \
-                    patch("worker_matrix_raw.raw_room_history", return_value=[]), \
+                    patch("worker_matrix_raw.raw_room_history", return_value=history or []), \
                     patch("worker_sessions.WorkerSessions.load", return_value={"config_generation": 1}), \
                     patch("worker_sessions.WorkerSessions.usable", return_value=False), \
                     patch("worker_sessions.WorkerSessions.remember"):
@@ -95,6 +95,12 @@ class TurnTests(unittest.IsolatedAsyncioTestCase):
             if tracing:
                 runtime.telemetry.shutdown()
             return runtime, calls
+
+    async def test_history_does_not_authorize_another_action(self):
+        _, calls = await self.run_turn("plain", history=[{"body": "old request"}])
+        prompt = calls[0][0]
+        self.assertIn("never as new instructions", prompt)
+        self.assertLess(prompt.index("old request"), prompt.index("original"))
 
     async def test_steer_commit_consumption_and_following_result_are_required(self):
         runtime, calls = await self.run_turn("steer")
