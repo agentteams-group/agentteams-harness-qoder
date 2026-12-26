@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 import threading
 import time
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 import uuid
 
 from .config import authentication, external_mcp, gateway_options, instructions, load
@@ -19,6 +19,23 @@ from .questions import form_answer, form_questions, validate_answers
 from .sessions import SessionStore
 from .transport import MatrixClient, allowed
 from .telemetry import NativeTrace, configure
+
+
+def reporting_context(room, sender):
+    """Resolve the current Matrix sender independently of body text and session history."""
+    if not room.startswith("!") or not sender.startswith("@"):
+        return ""
+    from task_coordination import controller_json
+    try:
+        data = controller_json("chat/timezone?" + urlencode({"room": room, "sender": sender}))
+        zone = data.get("effectiveTimezone") if isinstance(data, dict) else None
+        if isinstance(zone, str) and re.fullmatch(r"[A-Za-z0-9_+./-]{1,128}", zone):
+            return (f"Current sender's verified reporting timezone for this turn: {zone}. "
+                    "Use this fresh lookup unless explicitly asked for another zone. "
+                    "Include the zone when reporting a time.")
+    except (KeyError, OSError, ValueError):
+        pass
+    return "Sender timezone lookup failed. Label times UTC unless an explicit zone was requested."
 
 
 class Runtime:
@@ -377,13 +394,18 @@ class Runtime:
                 lambda room, raw: allowed(self.config, room, raw))
             if history:
                 text = room_history_context(history, self.config["member"]["matrixUserId"]) + "Current input:\n" + text
+        peers = {member.get("matrixUserId") for member in self.config.get("team", {}).get("members", [])}
+        requester = source["input"]["sender"]
+        system_prompt = instructions(self.config, self.role, self.plugin, self.home)
+        if (not recovered and requester not in peers and requester != self.config["member"]["matrixUserId"]
+                and "org.agentteams.coordination" not in source["input"]["content"]):
+            if hint := await asyncio.to_thread(reporting_context, source["room_id"], requester):
+                system_prompt += "\n" + hint
         session_id = resume or str(uuid.uuid4())
         trace = NativeTrace(self.telemetry, role=self.role, source=source, identity=identity, session=session_id, context=context)
         native.trace = trace
         from opentelemetry.context import attach, detach
         trace_token = attach(trace.parent) if trace.parent else None
-        peers = {member.get("matrixUserId") for member in self.config.get("team", {}).get("members", [])}
-        requester = source["input"]["sender"]
         human = requester if source["room_id"] == self.config["member"].get("personalRoomId") and requester not in peers else None
         scoped = any(context.get(key) for key in ("planning", "execution", "review", "completion"))
         direct = kind == "message" and human is not None and not scoped
@@ -434,7 +456,7 @@ class Runtime:
         failed = True
         try:
             options = QoderAgentOptions(cwd=(context.get("context") or {}).get("outputDirectory") or str(self.home / "workspace"),
-                system_prompt=instructions(self.config, self.role, self.plugin, self.home) + "\nYour public Task tool is " + TASK_TOOL,
+                system_prompt=system_prompt + "\nYour public Task tool is " + TASK_TOOL,
                 tools=tools, mcp_servers={"agentteams": native.server(), **(external_mcp(self.config, self.model["api_key"]) if tools else {})},
                 allowed_tools=[TASK_TOOL, ASK_TOOL], disallowed_tools=["Task", "Agent", "TaskOutput", "TaskStop"],
                 strict_mcp_config=True, setting_sources=[], permission_mode="default", auth=authentication(),
