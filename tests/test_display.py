@@ -7,6 +7,20 @@ from agentteams_qoder.display import TurnDisplay
 
 
 class DisplayTests(unittest.IsolatedAsyncioTestCase):
+    async def test_shell_receipt(self):
+        from pathlib import Path
+        import tempfile
+        client = Mock()
+        client.send_content.return_value = "$start"
+        display = TurnDisplay(client, {"room_id": "!room", "event_id": "$source"})
+        with tempfile.TemporaryDirectory() as root:
+            display.task_output = root
+            await display.tool("Bash", "one", {"command": "touch other"})
+            Path(root, "actual").touch()
+            await display.tool("Bash", "one", finished=True)
+        block = client.send_content.call_args.args[1]["m.new_content"]["org.agentteams.run"]["blocks"][0]
+        self.assertEqual(block["file_activity"]["path"], "actual")
+
     async def test_file_activity_is_stable_across_receipts(self):
         client = Mock()
         client.send_content.return_value = "$start"

@@ -63,6 +63,8 @@ class TurnDisplay:
                 block["arguments"] = {"file_path": block["file_activity"]["path"]}
             block["finished_at"] = int(time.time() * 1000)
             block["result"] = str(result)[:8192]
+        if name in {"Bash", "Write", "Edit"} and hasattr(self.files, "observe"):
+            self.files.observe(block, getattr(self, "task_output", None), command=name == "Bash")
         await self.publish("tool:" + identity, [dict(block)], name + ": " + block["status"])
 
     async def message(self, message):

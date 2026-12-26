@@ -433,6 +433,8 @@ class Runtime:
         answer = None
         failed = True
         try:
+            if context.get("execution"):
+                display.task_output = context["context"]["outputDirectory"]
             options = QoderAgentOptions(cwd=(context.get("context") or {}).get("outputDirectory") or str(self.home / "workspace"),
                 system_prompt=instructions(self.config, self.role, self.plugin, self.home) + "\nYour public Task tool is " + TASK_TOOL,
                 tools=tools, mcp_servers={"agentteams": native.server(), **(external_mcp(self.config, self.model["api_key"]) if tools else {})},
