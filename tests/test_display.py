@@ -7,6 +7,16 @@ from agentteams_qoder.display import TurnDisplay
 
 
 class DisplayTests(unittest.IsolatedAsyncioTestCase):
+    async def test_file_activity_is_stable_across_receipts(self):
+        client = Mock()
+        client.send_content.return_value = "$start"
+        display = TurnDisplay(client, {"room_id": "!room", "event_id": "$source"})
+        await display.tool("Edit", "one", {"file_path": "src/a", "new_string": "private"})
+        await display.tool("Edit", "one", finished=True)
+        block = client.send_content.call_args.args[1]["m.new_content"]["org.agentteams.run"]["blocks"][0]
+        self.assertEqual(block["file_activity"], {"path": "src/a"})
+        self.assertNotIn("new_string", block["arguments"])
+
     async def test_partial_thinking_closes_its_existing_card_when_final_text_arrives(self):
         client = Mock()
         client.send_content.return_value = "$thinking"

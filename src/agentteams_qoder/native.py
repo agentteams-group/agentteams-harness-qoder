@@ -192,7 +192,7 @@ class NativeTurn:
                 return {"hookSpecificOutput": {"hookEventName": "PreToolUse",
                     "permissionDecision": "deny", "permissionDecisionReason": str(error)}}
             if self.display:
-                await self.display.tool(name, call_id, event.get("tool_input"),
+                await self.display.tool(name, call_id, event.get("tool_input"), project=event.get("cwd"),
                     result=None if before else event.get("tool_response", event.get("error", event.get("denial_reason", "Completed"))),
                     failed=denied or failed, finished=not before)
             if name == TASK_TOOL and not before and not failed and self.complete:

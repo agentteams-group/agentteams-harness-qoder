@@ -5,6 +5,11 @@ import json
 import time
 
 
+try:
+    from run_file_activity import FileActivity
+except ImportError:  # Older Core build contexts
+    FileActivity = None
+
 class TurnDisplay:
     def __init__(self, client, source, *, direct=False, thinking=True, tools=True):
         self.client, self.source, self.direct = client, source, direct
@@ -12,6 +17,7 @@ class TurnDisplay:
         self.events, self.calls, self.fragments = {}, {}, {}
         self.lock = asyncio.Lock()
         self.last_fragment = 0
+        self.files = FileActivity() if FileActivity else None
 
     async def publish(self, key, blocks, body):
         async with self.lock:
@@ -24,6 +30,8 @@ class TurnDisplay:
             if key in self.events:
                 content = {**content, "body": "* " + body, "m.new_content": content,
                            "m.relates_to": {"rel_type": "m.replace", "event_id": self.events[key]}}
+                if any(block.get("file_activity") for block in blocks):
+                    content.pop("org.agentteams.run", None)
             sent = await asyncio.to_thread(self.client.send_content, self.source["room_id"], content, txn)
             self.events.setdefault(key, sent)
 
@@ -39,14 +47,20 @@ class TurnDisplay:
                 **({"message_id": message_id} if message_id else {})}},
             "qoder:" + self.source["event_id"] + ":execution:" + status)
 
-    async def tool(self, name, identity, arguments=None, *, result=None, failed=False, finished=False):
+    async def tool(self, name, identity, arguments=None, *, result=None, failed=False, finished=False, project=None):
         if not self.tools or not identity:
             return
         block = self.calls.setdefault(identity, {"type": "tool_call", "tool_name": name,
             "tool_call_id": identity, "arguments": arguments or {}, "started_at": int(time.time() * 1000)})
         terminal = finished or result is not None or failed
         block["status"] = "failed" if failed else "succeeded" if terminal else "running"
+        if self.files and not terminal and name in {"Write", "Edit"} and isinstance(arguments, dict) and "file_activity" not in block:
+            activity = await asyncio.to_thread(self.files.snapshot, arguments.get("file_path"), project)
+            if activity:
+                block["file_activity"] = activity
         if terminal:
+            if block.get("file_activity"):
+                block["arguments"] = {"file_path": block["file_activity"]["path"]}
             block["finished_at"] = int(time.time() * 1000)
             block["result"] = str(result)[:8192]
         await self.publish("tool:" + identity, [dict(block)], name + ": " + block["status"])
