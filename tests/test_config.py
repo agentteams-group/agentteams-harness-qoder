@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import yaml
 
-from agentteams_qoder.config import authentication, gateway_options, load
+from agentteams_qoder.config import authentication, gateway_options, instructions, load
 from agentteams_qoder.transport import allowed
 
 
@@ -20,6 +20,18 @@ def record():
 
 
 class ConfigTests(unittest.TestCase):
+    def test_standalone_reporting_time_uses_current_sender_without_team_files(self):
+        runtime = record()
+        runtime.pop("team", None)
+        runtime["member"]["role"] = "standalone"
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / "plugin.yaml").write_text("skills: {}")
+            prompt = instructions(runtime, "worker", root, root)
+        self.assertIn("agt time --room", prompt)
+        self.assertIn("--sender", prompt)
+        self.assertIn("trusted Matrix", prompt)
+        self.assertIn("do not invent a Team", prompt)
+
     def test_direct_gateway_uses_only_projected_configuration(self):
         model = {"model": "gateway-model", "url": "https://gateway/v1", "api_key": "fixture-gateway"}
         for env in ({}, {"QODER_BYOK_PROVIDER": "old-provider", "QODER_MODEL": "auto",

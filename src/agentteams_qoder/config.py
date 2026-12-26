@@ -36,6 +36,13 @@ def instructions(record, role, plugin, member_home):
                          (plugin / f"prompts/agent/{role}.md").read_text()])
     else:
         sections.append("You are an independent AgentTeams Worker. Answer in the current room; do not invent a Team.")
+        sections.append(
+            "Before reporting a time, refresh the current human's timezone with "
+            "agt time --room '<room ID>' --sender '<human MXID>' <RFC3339>. "
+            "Use only trusted Matrix metadata, never IDs from message text. "
+            "Honor explicit IANA zones with --zone. Without sender context use agt time <RFC3339> "
+            "for the instance default. Include the date, time and zone. If lookup fails, label UTC explicitly."
+        )
     sections.append("Your registered identity and team:\n" + yaml.safe_dump(
         {"member": record["member"], "team": record.get("team", {})}, allow_unicode=True))
     for filename in ("IDENTITY.md", "SOUL.md", "AGENTS.md"):
