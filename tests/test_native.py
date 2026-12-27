@@ -257,7 +257,8 @@ class LeaderIntakeTests(unittest.TestCase):
         native = common(PLUGIN, "task_native")
         with patch.object(native, "invoke", side_effect=[
                 {"active": True, "pending_task_ids": ["task-1"]}, {"planning": ["task-1"]}]) as invoke:
-            context, _ = self.runtime.prepare(self.source)
+            context, text = self.runtime.prepare(self.source)
+        self.assertIn("task-1", text)
         self.assertEqual(invoke.call_args_list[0].args[0]["nativeEventId"], "$verified")
         self.assertEqual(invoke.call_args_list[1].args[0]["event"]["pending_task_ids"], ["task-1"])
         self.assertEqual(context["sources"], [])
@@ -266,7 +267,21 @@ class LeaderIntakeTests(unittest.TestCase):
     def test_digest_is_not_a_task_phase(self, notify):
         notify.return_value = {"text": "digest", "meta": {"teamharness_coordination":
             {"kind": "assistant_digest"}}}
-        with patch.object(common(PLUGIN, "task_native"), "invoke") as invoke:
+        with patch.object(common(PLUGIN, "task_native"), "invoke", return_value={}) as invoke:
             context, _ = self.runtime.prepare(self.source)
-        invoke.assert_not_called()
+        invoke.assert_called_once_with({"operation": "prepare_event", "event": {"kind": "assistant_digest"}})
+        self.assertTrue(context["internalDigest"])
         self.assertFalse(context["sources"])
+
+class InternalDeliveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_internal_receipt_stays_private_on_recovery(self):
+        from agentteams_qoder.runtime import Runtime
+        runtime = Runtime.__new__(Runtime)
+        runtime.matrix = Mock()
+        runtime.matrix.message_claim.return_value = {
+            "identity": {"event_key": "source"}, "recovery": "deliver",
+            "execution": {}, "saved_result": "NO_REPLY"}
+        runtime.deliver = AsyncMock()
+        await runtime.process_message({"key": "source"})
+        runtime.matrix.message_complete.assert_called_once_with({"event_key": "source"})
+        runtime.deliver.assert_not_awaited()

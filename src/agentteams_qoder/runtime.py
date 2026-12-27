@@ -368,13 +368,17 @@ class Runtime:
                      "delivery_id": task.get("notifyTxn")}
         else:
             event = None
-        if event and event["kind"] != "assistant_digest":
+        if event:
             prepared = common(self.plugin, "task_native").invoke({"operation": "prepare_event", "event": event})
             if prepared.get("ok") is False:
                 raise ValueError("Task preparation is not available")
             context.update(prepared)
+            if event["kind"] == "assistant_digest":
+                context["internalDigest"] = True
+            if prepared.get("planning"):
+                text += "\nPlan these admitted tasks with an overview: " + json.dumps(prepared["planning"])
             text += "\n\n" + prepared.get("fact", "") + "\n" + json.dumps(common(self.plugin,"task_context").model_context(prepared.get("context") or {}), ensure_ascii=False)
-        elif not event and self.role in ("team_leader", "leader") and source["event_id"].startswith("$"):
+        elif self.role in ("team_leader", "leader") and source["event_id"].startswith("$"):
             native = common(self.plugin, "task_native")
             context.update(role=native.native_role(self.role), sourceRoom=source["room_id"])
             context["sources"] = native.invoke({"operation": "sources", "meta": {
@@ -557,7 +561,7 @@ class Runtime:
                 await asyncio.to_thread(sessions.remember, work, view, identity, session_id,
                                         self.store.digest(session_id), int(time.time()) + 86400)
             failed = False
-            return answer
+            return "NO_REPLY" if context.get("internalDigest") else answer
         finally:
             if prompt_file is not None:
                 prompt_file.close()
@@ -611,14 +615,19 @@ class Runtime:
             await asyncio.to_thread(self.matrix.message_cancel,claimed["identity"])
             return
         if claimed["recovery"] == "deliver":
-            event = await self.deliver(source["room_id"], claimed["identity"], claimed["execution"], claimed["saved_result"], reply_to=source["event_id"])
+            answer, saved = claimed["saved_result"], claimed
         elif claimed["recovery"] == "resume":
             if claimed.get("resume_text") and claimed["execution"].get("checkpoint"):
                 source = {**source, "input": {**source["input"], "content": {
                     **source["input"]["content"], "body": claimed["resume_text"]}}}
             answer = await self.execute(source, claimed["identity"])
             saved = await asyncio.to_thread(self.matrix.message_save_reply, claimed["identity"], answer)
-            event = await self.deliver(source["room_id"], claimed["identity"], saved["execution"], answer, reply_to=source["event_id"])
+        else:
+            return
+        if answer.strip() == "NO_REPLY":
+            await asyncio.to_thread(self.matrix.message_complete, claimed["identity"])
+            return
+        event = await self.deliver(source["room_id"], claimed["identity"], saved["execution"], answer, reply_to=source["event_id"])
         if event:
             direct = (source["room_id"] == self.config["member"].get("personalRoomId")
                       and "org.agentteams.coordination" not in source["input"]["content"])

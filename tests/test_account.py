@@ -64,3 +64,29 @@ class AccountRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await model_enabled(client, "agentteams-gateway/example"))
         client.get_context_usage.return_value = {"model": "other"}
         self.assertFalse(await model_enabled(client, None))
+
+
+class AccountLifecycleTests(unittest.TestCase):
+    def test_logout_removes_only_the_current_worker_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            profile = root / "profile"
+            profile.mkdir()
+            other = root / "other-worker"
+            other.write_text("retained")
+            (profile / "other").symlink_to(other)
+            (profile / ".qoder").mkdir()
+            (profile / ".qoder/session").write_text("test")
+            mark = root / "authorized"
+            mark.touch()
+            session = account.Account()
+            member = session.member = Mock()
+            with patch.object(account, "HOME", profile), patch.object(account, "MARK", mark), \
+                    patch.object(account.os, "chown"), patch.object(account, "stop_member") as stop:
+                self.assertFalse(session.handle("logout", "a" * 32)["authenticated"])
+                stop.assert_called_once_with(member)
+                self.assertIsNone(session.member)
+                self.assertFalse(mark.exists())
+                self.assertFalse(list(profile.iterdir()))
+                self.assertEqual(other.read_text(), "retained")
+                self.assertFalse(session.handle("status", "a" * 32)["authenticated"])
