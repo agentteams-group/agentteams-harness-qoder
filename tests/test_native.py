@@ -290,6 +290,18 @@ class LeaderIntakeTests(unittest.TestCase):
         self.assertEqual(context["sources"], [])
 
     @patch("task_coordination.notification")
+    def test_only_confirmed_obsolete_phase_can_retire(self, notify):
+        from agentteams_qoder.runtime import RetiredPhase
+        notify.return_value = {"text": "review", "meta": {"teamharness_coordination":
+            {"kind": "task_submitted", "id": "b" * 32}}}
+        with patch.object(common(PLUGIN, "task_native"), "invoke", side_effect=[
+                {"active": False, "replaced": True}, {"active": False}]):
+            with self.assertRaises(RetiredPhase):
+                self.runtime.prepare(self.source)
+            with self.assertRaises(ValueError):
+                self.runtime.prepare(self.source)
+
+    @patch("task_coordination.notification")
     def test_digest_is_not_a_task_phase(self, notify):
         notify.return_value = {"text": "digest", "meta": {"teamharness_coordination":
             {"kind": "assistant_digest"}}}

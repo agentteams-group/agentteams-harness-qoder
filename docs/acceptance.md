@@ -55,9 +55,23 @@ A trace was visible through the Controller. Full trace coverage is pending.
 The website templates were imported from agentteams-group/agentteams-group.github.io
 at 47d7c9eb85e6992da681c571e16e2d661f8f566f. One role per team used Qoder,
 with Codex gateway teammates. The debate completed three rounds and returned
-the verdict to the originating private room. The PPT writer and development
-analyst submitted their work. The video director needed a file-backed system
-prompt and a verified source binding before creating a task. Coordination
-event handling still needs a live recheck. The storage outage interrupted
-the run. These observations do not certify all four teams or a frozen
-candidate. Retain failures and rerun the admission matrix before promotion.
+the verdict to the originating private room. The PPT team delivered three
+editable slides and a chart after a separate attachment request. The
+development team fixed a test discovery error on rework. Both the standalone
+and discovery runs passed all 26 tests on the returned files. The video
+director used a file-backed prompt and a verified source binding. The operator
+ran the template tools in the two Workers once each and staged their output
+for delivery. Private attachments matched the frame and silent two-second
+video. This does not demonstrate autonomous media production.
+
+Twenty Manager-initiated CSV exercises used one Worker image
+`sha256:07818ece2268ebe056ab22fed000bebe6a1c08c867a87712fcd77fa4ac4f8f8f`.
+Nine simple and nine multi-step deliveries matched the expected files and
+had Worker traces. S02 omitted the attachment. C01 failed handoff and
+delivery. C03 recovered after storage interruption but exceeded 900 seconds.
+C05 required a reminder. At most nine simple and seven multi-step runs qualify.
+Gateway teammates used Codex. This account did not permit Qoder BYOK.
+
+The per-session scheduler and stale notification tests postdate the batch.
+Repeat the admission matrix on a frozen build including these changes.
+Keep original failures in the evidence. Pending gates above still apply.

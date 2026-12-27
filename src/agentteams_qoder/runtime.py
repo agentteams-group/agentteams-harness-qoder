@@ -1,5 +1,6 @@
 """Qoder SDK execution with Controller-owned input, Task and reply recovery."""
 import asyncio
+from copy import copy
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -33,6 +34,10 @@ async def model_enabled(client, selected):
     return any(m.get("value") == selected and m.get("isEnabled") for m in models)
 
 
+class RetiredPhase(Exception):
+    """Core confirmed this notification no longer owns an active phase."""
+
+
 class Runtime:
     def __init__(self):
         from task_recovery import Recovery
@@ -51,6 +56,7 @@ class Runtime:
                                     event_types=("m.room.message", "org.agentteams.coordination"))
         self.joined = set()
         self.rooms_loaded = False
+        self.running = {}
         self.active = None
         self.pending_requests = {}
         self.last_sync = 0
@@ -357,6 +363,8 @@ class Runtime:
                 admission = common(self.plugin, "task_native").invoke({"operation": "admit_event",
                     "eventId": event["id"], "nativeEventId": source["event_id"]})
                 if admission.get("active") is not True:
+                    if any(admission.get(k) is True for k in ("settled", "reused", "replaced", "failed")):
+                        raise RetiredPhase()
                     raise ValueError("Coordination phase is no longer active")
                 if event["kind"] == "handoff":
                     event["pending_task_ids"] = admission.get("pending_task_ids")
@@ -624,7 +632,10 @@ class Runtime:
             if claimed.get("resume_text") and claimed["execution"].get("checkpoint"):
                 source = {**source, "input": {**source["input"], "content": {
                     **source["input"]["content"], "body": claimed["resume_text"]}}}
-            answer = await self.execute(source, claimed["identity"])
+            try:
+                answer = await self.execute(source, claimed["identity"])
+            except RetiredPhase:
+                answer = "NO_REPLY"
             saved = await asyncio.to_thread(self.matrix.message_save_reply, claimed["identity"], answer)
         else:
             return
@@ -663,14 +674,58 @@ class Runtime:
         saved, answer = await asyncio.to_thread(self.recovery.prepare_reply, identity["task_id"], identity["team_id"], answer)
         await self.deliver(room, identity, saved["execution"], answer, task=True, run=source["event_id"])
 
+    @staticmethod
+    def session_key(item):
+        # Only notifications already admitted by classify can use this field.
+        content = item["input"]["content"]
+        for field in ("org.agentteams.coordination", "channel_meta", "teamharness_coordination"):
+            content = content.get(field) if isinstance(content, dict) else None
+        kind = content.get("kind") if isinstance(content, dict) else None
+        return item["room_id"], "digest" if kind == "assistant_digest" else "chat"
+
+    def schedule(self, key, method, *args):
+        if key in self.running:
+            return False
+        # Share the durable store's write lock, but never the SDK callbacks,
+        # pending answers, active run or a mutable client configuration.
+        turn = copy(self)
+        turn.client = copy(self.client)
+        turn.store = copy(self.store)
+        turn.active, turn.pending_requests = None, {}
+        self.running[key] = (turn, asyncio.create_task(getattr(turn, method)(*args)))
+        return True
+
+    def control_target(self, item):
+        content = item["input"]["content"]
+        wire, answer = content.get("com.agentteams.control"), content.get("com.agentteams.answer")
+        for (room, _), (turn, _) in self.running.items():
+            if room != item["room_id"] or not turn.active:
+                continue
+            if isinstance(wire, dict) and wire.get("run_id") == turn.active["run"]:
+                return turn
+            if isinstance(answer, dict) and isinstance(answer.get("confirmation_id"), str) and answer["confirmation_id"] in turn.pending_requests:
+                return turn
+        return self.running.get((item["room_id"], "chat"), (self, None))[0]
+
     async def run(self):
         from runtime_observability import event
         from worker_handoff import recovery_scanned
 
         await asyncio.to_thread(self.matrix.start)
-        running = None
         while True:
             try:
+                # Reap before polling. A turn finishing during the poll still owns
+                # its session until the next fresh snapshot.
+                for key, (_, running) in list(self.running.items()):
+                    if not running.done():
+                        continue
+                    del self.running[key]
+                    try:
+                        running.result()
+                    except asyncio.CancelledError:
+                        event("turn.cancelled")
+                    except Exception as error:
+                        event("turn.failed", error_type=type(error).__name__, error=str(error))
                 snapshot, gaps = await asyncio.to_thread(self.inbox.poll)
                 self.last_sync = time.monotonic()
                 inputs = [dict(item, key=key) for key in snapshot["state"]["pending"]
@@ -678,18 +733,10 @@ class Runtime:
                           and not snapshot["state"]["rooms"].get(item["room_id"], {}).get("gaps")]
                 consumed = set()
                 for item in inputs:
-                    if item["intent"] == "message" and await self.control(item):
+                    if item["intent"] == "message" and await self.control_target(item).control(item):
                         consumed.add(item["key"])
                 inputs = [item for item in inputs if item["key"] not in consumed]
-                if running and running.done():
-                    try:
-                        running.result()
-                    except asyncio.CancelledError:
-                        event("turn.cancelled")
-                    except Exception as error:
-                        event("turn.failed", error_type=type(error).__name__, error=str(error))
-                    running = None
-                if not running:
+                if len(self.running) < 4:
                     previous_model = self.model
                     self.config, self.role, matrix, self.model = load(self.path)
                     self.client.config = matrix
@@ -711,9 +758,10 @@ class Runtime:
                         if not self.gateway_ready and cp.get("delivery") != "pending":
                             continue
                         if entry["task"].get("room_id") in self.joined:
-                            running = asyncio.create_task(self.process_task(tasks, entry, inputs))
-                            break
-                    if not running:
+                            self.schedule((entry["task"]["room_id"], "chat"), "process_task", tasks, entry, inputs)
+                            if len(self.running) >= 4:
+                                break
+                    if len(self.running) < 4:
                         for item in inputs:
                             cp = (item.get("execution") or {}).get("checkpoint") or {}
                             if not self.gateway_ready and cp.get("delivery") != "pending":
@@ -721,8 +769,9 @@ class Runtime:
                             if (item["intent"] == "message" and cp.get("delivery") != "delivered"
                                     and (item.get("execution") or {}).get("state") not in {"cancelled", "needs_verification"}
                                     and (cp.get("operation") or {}).get("state") not in {"started", "unknown"}):
-                                running = asyncio.create_task(self.process_message(item))
-                                break
+                                self.schedule(self.session_key(item), "process_message", item)
+                                if len(self.running) >= 4:
+                                    break
                 await asyncio.sleep(1)
             except Exception as error:
                 event("runtime.pending", error_type=type(error).__name__)
@@ -737,7 +786,7 @@ def main():
             self.send_response(200 if healthy else 503)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
-            self.wfile.write(json.dumps({"ok": healthy, "runtime": "qoder", "active": runtime.active is not None,
+            self.wfile.write(json.dumps({"ok": healthy, "runtime": "qoder", "active": bool(runtime.running),
                                         "model_ready": runtime.gateway_ready}).encode())
         def log_message(self, *_args):
             pass
