@@ -1,5 +1,13 @@
 # Candidate evidence and remaining admission gates
 
+## Subscription-only update
+
+The current Docker adapter uses the official per-Worker login and the account default model. The custom provider route was removed. Earlier gateway diagnostics below are retained only as historical evidence. No gateway entitlement is needed for a Qoder subscription Worker.
+
+The local ARM64 subscription-only image passed 84 isolated tests. Startup without the subscription marker exited before login even when supplied a gateway key. A signed-in test Worker retained its account volume and completed a new private message in 7.568 seconds. Earlier batch results predate this change.
+
+## Historical evidence
+
 Recorded 2026-11-24. These results are separate evidence layers, not a production acceptance claim.
 
 ## Frozen inputs

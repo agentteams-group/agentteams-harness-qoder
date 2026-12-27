@@ -52,18 +52,13 @@ class AccountRoutingTests(unittest.IsolatedAsyncioTestCase):
     async def test_organization_default_and_gateway_are_independent(self):
         from unittest.mock import AsyncMock
         from agentteams_qoder.runtime import model_enabled
-        from agentteams_qoder.config import gateway_options
         client = AsyncMock()
         client.get_available_models.return_value = [{"value": "mode-team", "isEnabled": True}]
         client.get_context_usage.return_value = {"model": "mode-team"}
         with patch.dict(os.environ, {"AGENTTEAMS_QODER_SUBSCRIPTION": "1"}):
-            options = gateway_options({})
-            self.assertIsNone(options["model"])
-            self.assertEqual(options["settings"], {})
-            self.assertTrue(await model_enabled(client, None))
-        self.assertFalse(await model_enabled(client, "agentteams-gateway/example"))
+            self.assertTrue(await model_enabled(client))
         client.get_context_usage.return_value = {"model": "other"}
-        self.assertFalse(await model_enabled(client, None))
+        self.assertFalse(await model_enabled(client))
 
 
 class AccountLifecycleTests(unittest.TestCase):

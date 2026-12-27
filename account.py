@@ -36,8 +36,10 @@ def login_url(data):
 
 def launch(args, *, worker=False):
     env = dict(os.environ) if worker else {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8"}
-    env.update(HOME=str(HOME), QODER_CONFIG_DIR=str(HOME / ".qoder"), CI="1",
-               QODER_MODEL_ROUTE="account", QODER_AUTH_MODE="local", QODER_ACCOUNT_MODEL="auto")
+    for key in ("QODER_MODEL_ROUTE", "QODER_ACCOUNT_MODEL", "QODER_SDK_CUSTOM_BASE_URL_BYOK",
+                "QODER_PERSONAL_ACCESS_TOKEN", "QODER_SERVICE_ACCOUNT_KEY", "AGENTTEAMS_WORKER_GATEWAY_KEY"):
+        env.pop(key, None)
+    env.update(HOME=str(HOME), QODER_CONFIG_DIR=str(HOME / ".qoder"), CI="1", QODER_AUTH_MODE="local")
     return subprocess.Popen(args, cwd=HOME, env=env, user=UID, group=UID, extra_groups=[],
                             stdin=subprocess.DEVNULL, start_new_session=True,
                             stdout=None if worker else subprocess.PIPE,

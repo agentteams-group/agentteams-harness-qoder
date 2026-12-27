@@ -13,7 +13,7 @@ import time
 from urllib.parse import quote
 import uuid
 
-from .config import authentication, external_mcp, gateway_options, instructions, load
+from .config import authentication, external_mcp, instructions, load
 from .core import common
 from .native import ASK_TOOL, FILE_WRITES, NativeTurn, TASK_TOOL
 from .display import TurnDisplay
@@ -23,15 +23,11 @@ from .transport import MatrixClient, allowed
 from .telemetry import NativeTrace, configure
 
 
-async def model_enabled(client, selected):
+async def model_enabled(client):
     models = await client.get_available_models()
-    if selected is None:
-        # A Team account can expose only organization-specific mode IDs.
-        # Ask the CLI which default it resolved, without overriding routing.
-        selected = (await client.get_context_usage()).get("model")
-        if not selected:
-            return False
-    return any(m.get("value") == selected and m.get("isEnabled") for m in models)
+    # A Team account can expose only organization-specific mode IDs.
+    selected = (await client.get_context_usage()).get("model")
+    return bool(selected) and any(m.get("value") == selected and m.get("isEnabled") for m in models)
 
 
 class RetiredPhase(Exception):
@@ -60,7 +56,7 @@ class Runtime:
         self.active = None
         self.pending_requests = {}
         self.last_sync = 0
-        self.gateway_ready, self.last_gateway_check = False, 0
+        self.model_ready, self.last_model_check = False, 0
         self.telemetry = configure()
         prefix = os.environ["AGENTTEAMS_STORAGE_PREFIX"].rstrip("/")
         member = self.config["member"]["runtimeName"]
@@ -149,26 +145,22 @@ class Runtime:
 
     @property
     def config_dir(self):
-        if os.getenv("AGENTTEAMS_QODER_SUBSCRIPTION") == "1":
-            return os.environ["QODER_CONFIG_DIR"]
-        return str(self.home / ".qoder")
+        return os.environ["QODER_CONFIG_DIR"]
 
-    async def check_gateway(self):
+
+    async def check_model(self):
         """Check the configured native model without sending an inference request."""
         from qoder_agent_sdk import QoderAgentOptions, QoderSDKClient
 
-        self.gateway_ready = False
-        self.last_gateway_check = time.monotonic()
-        gateway = gateway_options(self.model)
+        self.model_ready = False
+        self.last_model_check = time.monotonic()
         options = QoderAgentOptions(auth=authentication(), cwd=self.home / "workspace", tools=[], setting_sources=[],
-            model=gateway["model"], settings=gateway["settings"],
-            env={**gateway["env"], "QODER_CONFIG_DIR": self.config_dir})
+            model=None, settings={},
+            env={"QODER_CONFIG_DIR": self.config_dir})
         async with QoderSDKClient(options=options) as client:
-            if not await model_enabled(client, gateway["model"]):
-                if os.getenv("AGENTTEAMS_QODER_SUBSCRIPTION") == "1":
-                    raise ValueError("Qoder did not enable the account default model")
-                raise ValueError("Qoder did not enable the projected gateway model")
-        self.gateway_ready = True
+            if not await model_enabled(client):
+                raise ValueError("Qoder did not enable the account default model")
+        self.model_ready = True
 
     async def human_request(self, kind, native_id, tool, *, parameters="", risk_details="", questions=None, validator=None, signal=None):
         active = self.active
@@ -416,7 +408,6 @@ class Runtime:
         from qoder_agent_sdk import QoderAgentOptions, QoderSDKClient, HookMatcher, ResultMessage, AssistantMessage, UserMessage
         from worker_sessions import WorkerSessions
 
-        gateway = gateway_options(self.model)
         context, text = await asyncio.to_thread(self.prepare, source, recovered=recovered)
         kind = "task" if recovered else "message"
         native = NativeTurn(self.plugin, context, recovery=self.recovery, matrix=self.matrix, kind=kind, identity=identity, ask=self.ask)
@@ -486,11 +477,9 @@ class Runtime:
 
         async def resolve_model(_context):
             trace.model_start(_context)
-            return {} if gateway["model"] is None else {"model": gateway["model"]}
+            return {}
 
-        tools = [] if any(context.get(key) for key in ("planning", "review", "completion")) else ["Read", "Write", "Edit", "Bash", "Glob", "Grep"]
-        if os.getenv("AGENTTEAMS_QODER_SUBSCRIPTION") == "1":
-            tools = [tool for tool in tools if tool in FILE_WRITES or tool == "Read"]
+        tools = [] if any(context.get(key) for key in ("planning", "review", "completion")) else ["Read", "Write", "Edit"]
         answer = None
         failed = True
         prompt_file = None
@@ -511,17 +500,14 @@ class Runtime:
                 hooks={name: [HookMatcher(hooks=[native.hook])] for name in
                        ("PreToolUse", "PostToolUse", "PostToolUseFailure", "PermissionDenied")} | {"Stop": [HookMatcher(hooks=[native.stop])]},
                 resolve_model=resolve_model, session_store=self.store, session_store_flush="eager",
-                model=gateway["model"], settings=gateway["settings"],
-                env={**gateway["env"], "QODER_CONFIG_DIR": self.config_dir},
+                model=None, settings={},
+                env={"QODER_CONFIG_DIR": self.config_dir},
                 resume=resume, session_id=None if resume else session_id, max_turns=50)
             self.store.committed = committed
             async with QoderSDKClient(options=options) as client:
-                if not await model_enabled(client, gateway["model"]):
-                    if os.getenv("AGENTTEAMS_QODER_SUBSCRIPTION") == "1":
-                        raise RuntimeError("Qoder did not enable the account default model")
-                    raise RuntimeError("Qoder did not enable the projected OpenAI-compatible gateway model; "
-                                       "check Qoder SDK custom-endpoint support and account permissions")
-                self.gateway_ready = True
+                if not await model_enabled(client):
+                    raise RuntimeError("Qoder did not enable the account default model")
+                self.model_ready = True
                 active["client"] = client
                 self.active = active
                 status = await client.get_mcp_status()
@@ -766,10 +752,10 @@ class Runtime:
                     self.config, self.role, matrix, self.model = load(self.path)
                     self.client.config = matrix
                     if previous_model != self.model:
-                        self.gateway_ready, self.last_gateway_check = False, 0
-                    if not self.gateway_ready and time.monotonic() - self.last_gateway_check >= 30:
+                        self.model_ready, self.last_model_check = False, 0
+                    if not self.model_ready and time.monotonic() - self.last_model_check >= 30:
                         try:
-                            await self.check_gateway()
+                            await self.check_model()
                         except Exception as error:
                             event("model.unavailable", error_type=type(error).__name__)
                     tasks = await asyncio.to_thread(self.recovery.discover)
@@ -780,7 +766,7 @@ class Runtime:
                         cp = execution.get("checkpoint") or {}
                         if execution.get("state") == "needs_verification" or (entry["task"]["status"] == "submitted" and cp.get("delivery") != "pending"):
                             continue
-                        if not self.gateway_ready and cp.get("delivery") != "pending":
+                        if not self.model_ready and cp.get("delivery") != "pending":
                             continue
                         if entry["task"].get("room_id") in self.joined:
                             self.schedule((entry["task"]["room_id"], "chat"), "process_task", tasks, entry, inputs)
@@ -789,7 +775,7 @@ class Runtime:
                     if len(self.running) < 4:
                         for item in inputs:
                             cp = (item.get("execution") or {}).get("checkpoint") or {}
-                            if not self.gateway_ready and cp.get("delivery") != "pending":
+                            if not self.model_ready and cp.get("delivery") != "pending":
                                 continue
                             if (item["intent"] == "message" and cp.get("delivery") != "delivered"
                                     and (item.get("execution") or {}).get("state") not in {"cancelled", "needs_verification"}
@@ -807,12 +793,12 @@ def main():
     runtime = Runtime()
     class Health(BaseHTTPRequestHandler):
         def do_GET(self):
-            healthy = self.path == "/healthz" and time.monotonic() - runtime.last_sync < 30 and runtime.gateway_ready
+            healthy = self.path == "/healthz" and time.monotonic() - runtime.last_sync < 30 and runtime.model_ready
             self.send_response(200 if healthy else 503)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
             self.wfile.write(json.dumps({"ok": healthy, "runtime": "qoder", "active": bool(runtime.running),
-                                        "model_ready": runtime.gateway_ready}).encode())
+                                        "model_ready": runtime.model_ready}).encode())
         def log_message(self, *_args):
             pass
     server = ThreadingHTTPServer(("0.0.0.0", 8088), Health)

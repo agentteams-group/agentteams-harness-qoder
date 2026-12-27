@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import yaml
 
-from agentteams_qoder.config import authentication, gateway_options, load
+from agentteams_qoder.config import authentication, load
 from agentteams_qoder.transport import allowed
 
 
@@ -20,32 +20,11 @@ def record():
 
 
 class ConfigTests(unittest.TestCase):
-    def test_direct_gateway_uses_only_projected_configuration(self):
-        model = {"model": "gateway-model", "url": "https://gateway/v1", "api_key": "fixture-gateway"}
-        for env in ({}, {"QODER_BYOK_PROVIDER": "old-provider", "QODER_MODEL": "auto",
-                         "QODER_MODEL_SOURCE": "service"}):
-            with patch.dict(os.environ, env, clear=True):
-                options = gateway_options(model)
-            self.assertEqual(options["model"], "agentteams-gateway/gateway-model")
-            self.assertEqual(options["settings"], {"providers": {"agentteams-gateway": {
-                "type": "openai-compatible", "protocol": "openai", "model": "gateway-model",
-                "baseUrl": "https://gateway/v1", "apiKey": "fixture-gateway"}}})
-
-    def test_incomplete_gateway_fails_instead_of_selecting_account_model(self):
-        model = {"model": "gateway-model", "url": "https://gateway/v1", "api_key": "fixture-gateway"}
-        for field in model:
-            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "gateway"):
-                gateway_options({**model, field: ""})
-
-    def test_account_model_requires_explicit_operator_selection(self):
-        with patch.dict(os.environ,{"QODER_MODEL_ROUTE":"account"},clear=True):
-            self.assertEqual(gateway_options({}),{"model":"auto","settings":{},"env":{}})
-        with patch.dict(os.environ,{"QODER_MODEL_ROUTE":"unexpected"},clear=True):
-            with self.assertRaises(ValueError):gateway_options({})
-
-    def test_projected_gateway_and_role(self):
+    def test_subscription_never_uses_projected_gateway_credentials(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
-                "AGENTTEAMS_WORKER_NAME": "worker", "AGENTTEAMS_WORKER_GATEWAY_KEY": "fixture-gateway", "AGENTTEAMS_WORKER_MATRIX_TOKEN": "fixture-matrix"}):
+                "AGENTTEAMS_WORKER_NAME": "worker", "AGENTTEAMS_WORKER_GATEWAY_KEY": "fixture-gateway",
+                "AGENTTEAMS_MCP_CONSUMER": "fixture-mcp", "AGENTTEAMS_WORKER_MATRIX_TOKEN": "fixture-matrix",
+                "AGENTTEAMS_QODER_SUBSCRIPTION": "1"}):
             path = Path(directory) / "runtime.yaml"
             source = record()
             source["member"]["role"] = "team_leader"
@@ -53,12 +32,15 @@ class ConfigTests(unittest.TestCase):
             _, role, matrix, model = load(path)
             self.assertEqual(role, "leader")
             self.assertEqual(matrix["accessToken"], "fixture-matrix")
-            self.assertEqual(model["url"], "http://gateway/v1")
-            self.assertNotIn("fixture-gateway", path.read_text())
+            self.assertEqual(model, {"model": "auto", "api_key": "fixture-mcp"})
+            os.environ["AGENTTEAMS_QODER_SUBSCRIPTION"] = "0"
+            with self.assertRaisesRegex(ValueError, "qoder-subscription"):
+                load(path)
 
-    def test_unconfigured_qoder_auth_fails_explicitly(self):
-        with patch.dict(os.environ, {}, clear=True):
-            with self.assertRaisesRegex(ValueError, "QODER"):
+    def test_gateway_credentials_cannot_replace_worker_login(self):
+        with patch.dict(os.environ, {"QODER_SERVICE_ACCOUNT_KEY": "fixture",
+                                      "QODER_PERSONAL_ACCESS_TOKEN": "fixture"}, clear=True):
+            with self.assertRaisesRegex(ValueError, "qoder-subscription"):
                 authentication()
 
     def test_direct_sender_policy_and_self_echo(self):
