@@ -111,7 +111,18 @@ class Runtime:
             return PermissionResultDeny(message="No active native tool identity")
         native = self.active["native"]
         prepared = native.context.get("context") or {}
-        if native.context.get("execution") and name in {"Read", "Glob", "Grep", "Write", "Edit"}:
+        # Keep the SDK's default permission mode and PreToolUse path checks.
+        # Only the host decision is automated. Questions remain separate.
+        from runtime_control import approval_mode, mcp_approval
+        if name in {"Read", "Glob", "Grep", "Write", "Edit", "Bash"}:
+            mode = approval_mode(self.config)
+        elif name.startswith("mcp__") and name.count("__") == 2 and name not in {TASK_TOOL, ASK_TOOL}:
+            mode = mcp_approval(self.config, name.split("__")[1])
+        else:
+            mode = "ask"
+        if mode == "allow":
+            return PermissionResultAllow(updated_input=arguments)
+        if mode is None and native.context.get("execution") and name in {"Read", "Glob", "Grep", "Write", "Edit"}:
             output = Path(prepared["outputDirectory"]).resolve()
             path = (output / (arguments.get("file_path") or arguments.get("path") or ".")).resolve()
             if name in {"Write", "Edit"}:
