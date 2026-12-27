@@ -5,6 +5,8 @@ from urllib.parse import urlsplit
 
 import yaml
 
+from agentteams_workspace_prompt import workspace_prompt_for_turn
+
 
 def load(path):
     from worker_runtime_config import project
@@ -41,10 +43,14 @@ def instructions(record, role, plugin, member_home):
         sections.append("You are an independent AgentTeams Worker. Answer in the current room; do not invent a Team.")
     sections.append("Your registered identity and team:\n" + yaml.safe_dump(
         {"member": record["member"], "team": record.get("team", {})}, allow_unicode=True))
-    for filename in ("IDENTITY.md", "SOUL.md", "AGENTS.md"):
-        asset = member_home / filename
-        if asset.is_file():
-            sections.append(asset.read_text())
+    committed = workspace_prompt_for_turn(record, role)
+    if committed is not None:
+        sections.append(committed)
+    else:
+        for filename in ("IDENTITY.md", "SOUL.md", "AGENTS.md"):
+            asset = member_home / filename
+            if asset.is_file():
+                sections.append(asset.read_text())
     manifest = yaml.safe_load((plugin / "plugin.yaml").read_text())
     builtins = set()
     for section in ("agent", "team"):
@@ -56,7 +62,7 @@ def instructions(record, role, plugin, member_home):
                     raise ValueError("Shared skill escapes plugin directory")
                 sections.append(source.read_text())
     for name, value in record.get("desired", {}).get("inlineConfig", {}).items():
-        if name in {"identity", "soul", "agents"} and value:
+        if committed is None and name in {"identity", "soul", "agents"} and value:
             sections.append(name + ":\n" + value)
     for name in record.get("desired", {}).get("skills", []):
         if name in builtins:

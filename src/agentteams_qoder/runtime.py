@@ -494,7 +494,7 @@ class Runtime:
         failed = True
         prompt_file = None
         try:
-            prompt = DIGEST_PROMPT if digest else instructions(self.config, self.role, self.plugin, self.home) + "\nYour public Task tool is " + TASK_TOOL
+            prompt = DIGEST_PROMPT if digest else await asyncio.to_thread(instructions, self.config, self.role, self.plugin, self.home) + "\nYour public Task tool is " + TASK_TOOL
             # Linux limits a single exec argument to 32 pages, including the NUL.
             if len(prompt.encode("utf-8")) >= 128 * 1024:
                 prompt_file = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8")

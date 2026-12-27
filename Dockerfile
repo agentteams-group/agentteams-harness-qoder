@@ -19,6 +19,7 @@ RUN pip install --no-cache-dir /opt/agentteams/qoder \
     && ln -s /opt/agentteams/scripts/lib/mc-wrapper.sh /usr/local/bin/mc
 COPY scripts/entrypoint.sh /opt/agentteams/entrypoint.sh
 ENV PYTHONPATH=/opt/agentteams/scripts/lib
+LABEL io.agentteams.harness.prompt-source="workspace-v1"
 EXPOSE 8088
 COPY health_adapter.py /opt/agentteams/health_adapter.py
 RUN printf '#!/bin/sh\nexec python3 /opt/agentteams/health_adapter.py "$@"\n' > /opt/agentteams/harness-health \

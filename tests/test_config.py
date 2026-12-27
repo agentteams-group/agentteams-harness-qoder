@@ -93,3 +93,25 @@ class ConfigTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WorkspacePromptTests(unittest.TestCase):
+    def test_authoritative_revision_replaces_legacy_assets_on_every_turn(self):
+        from agentteams_qoder.config import instructions
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "plugin.yaml").write_text("skills: {}")
+            for name in ("IDENTITY.md", "SOUL.md", "AGENTS.md"):
+                (root / name).write_text("legacy-private")
+            config = {"member": {"name": "test"}, "desired": {"promptSource": "workspace-v1",
+                      "inlineConfig": {"agents": "legacy-inline"}}}
+            with patch("agentteams_qoder.config.workspace_prompt_for_turn",
+                       side_effect=["revision one", "revision two", OSError("unavailable")]):
+                for version in ("revision one", "revision two"):
+                    prompt = instructions(config, "worker", root, root)
+                    self.assertEqual(prompt.count(version), 1)
+                    self.assertNotIn("legacy-", prompt)
+                with self.assertRaises(OSError):
+                    instructions(config, "worker", root, root)
+            del config["desired"]["promptSource"]
+            self.assertIn("legacy-private", instructions(config, "worker", root, root))
