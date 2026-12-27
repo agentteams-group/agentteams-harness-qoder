@@ -722,7 +722,21 @@ class Runtime:
         from runtime_observability import event
         from worker_handoff import recovery_scanned
 
-        await asyncio.to_thread(self.matrix.start)
+        from task_recovery import RecoveryUnavailable
+        from urllib.error import HTTPError
+
+        # A lost registration response may already have committed. WorkerMatrix
+        # rereads the active process identity before each conditional write.
+        while True:
+            try:
+                await asyncio.to_thread(self.matrix.start)
+                break
+            except RecoveryUnavailable as error:
+                cause = error.__cause__
+                if isinstance(cause, HTTPError) and 400 <= cause.code < 500 and cause.code not in (408, 429):
+                    raise
+                event("runtime.registration.pending", error_type=type(error).__name__)
+                await asyncio.sleep(5)
         while True:
             try:
                 # Reap before polling. A turn finishing during the poll still owns

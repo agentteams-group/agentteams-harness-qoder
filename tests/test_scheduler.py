@@ -61,3 +61,45 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
         item["input"]["content"]["org.agentteams.coordination"] = {
             "channel_meta":{"teamharness_coordination":{"kind":"assistant_digest"}}}
         self.assertEqual(Runtime.session_key(item), ("!a", "digest"))
+
+
+class RegistrationTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        from unittest.mock import AsyncMock, Mock, patch
+        self.runtime = Probe()
+        self.runtime.matrix = Mock()
+        self.runtime.inbox = Mock()
+        self.events = self.enterContext(patch("runtime_observability.event"))
+        self.delay = self.enterContext(patch("agentteams_qoder.runtime.asyncio.sleep", new_callable=AsyncMock))
+
+    async def test_registration_and_poll_outages_do_not_restart_the_receiver(self):
+        from task_recovery import RecoveryUnavailable
+        self.runtime.matrix.start.side_effect = [RecoveryUnavailable("offline")] * 4 + [None]
+        self.runtime.inbox.poll.side_effect = [RecoveryUnavailable("offline")] * 4 + [asyncio.CancelledError()]
+        with self.assertRaises(asyncio.CancelledError):
+            await self.runtime.run()
+        self.assertEqual(self.runtime.matrix.start.call_count, 5)
+        self.assertEqual(self.runtime.inbox.poll.call_count, 5)
+        self.assertEqual(self.delay.await_count, 8)
+        self.assertEqual(self.events.call_count, 8)
+
+    async def test_stop_during_registration_backoff_does_not_start_polling(self):
+        from task_recovery import RecoveryUnavailable
+        self.runtime.matrix.start.side_effect = RecoveryUnavailable("offline")
+        self.delay.side_effect = asyncio.CancelledError()
+        with self.assertRaises(asyncio.CancelledError):
+            await self.runtime.run()
+        self.runtime.matrix.start.assert_called_once()
+        self.runtime.inbox.poll.assert_not_called()
+
+    async def test_registration_denial_and_missing_dependencies_are_terminal(self):
+        from task_recovery import RecoveryConflict, RecoveryUnavailable
+        from urllib.error import HTTPError
+        denied = RecoveryUnavailable("unauthorized")
+        denied.__cause__ = HTTPError("https://example.invalid", 401, "", {}, None)
+        for failure in (denied, RecoveryConflict("wrong instance"), FileNotFoundError("dependency")):
+            self.runtime.matrix.start.side_effect = [failure, AssertionError("unexpected retry")]
+            with self.assertRaises(type(failure)):
+                await self.runtime.run()
+        self.runtime.inbox.poll.assert_not_called()
+        self.delay.assert_not_awaited()
