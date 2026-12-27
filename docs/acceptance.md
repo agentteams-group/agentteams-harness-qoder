@@ -75,3 +75,23 @@ Gateway teammates used Codex. This account did not permit Qoder BYOK.
 The per-session scheduler and stale notification tests postdate the batch.
 Repeat the admission matrix on a frozen build including these changes.
 Keep original failures in the evidence. Pending gates above still apply.
+
+### Preflight for the website squads
+
+Before starting the mixed Docker run, check the actual task environment in
+each container. Run the following as the user who will execute the tools,
+with the Worker container name, user and role set for the current test.
+
+```sh
+docker exec -i --user "$WORKER_UID" "$WORKER_CONTAINER" python3 -B - "$ROLE" < tests/squad_preflight.py
+```
+
+Use `ppt` for the designer, `film` for the producer, `test` for the Python
+tester and `member` for the remaining roles. These are requirements of
+this fixture only. Resolve diagnostics before dispatch. In particular,
+select the working python-pptx interpreter in the assignment when it
+differs from the default. Supply ffmpeg and ffprobe in the producer image.
+Do not install packages, kill processes or delete package locks during
+tasks. Automatic tool approval does not answer a creative choice or
+authorize a new paid generation. Run these checks separately from the
+live result, which still requires task and attachment verification.
