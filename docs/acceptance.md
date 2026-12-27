@@ -1,6 +1,12 @@
-# Candidate evidence and remaining admission gates
+# Qoder validation by version
 
-## Subscription-only update
+## Docker subscription validation
+
+A local ARM64 image at Harness `5e679d3` and Core `e76b80462` completed ten CSV and ten settlement tasks from independent Manager private messages. All 40 delivered files matched independent calculations and accepted artifact hashes. The slowest simple task took 54.982 seconds and the slowest complex task took 95.625 seconds. A separate task retained all five files across a Qoder to Codex to Qoder switch.
+
+A later build with workspace prompt support passed 94 offline tests. Two members switched back from Codex, kept their account volumes and wrote identically named drafts in separate directories. The two final files matched their tool payloads and passed independent checks. The earlier twenty tasks only count toward the original image.
+
+## Earlier subscription-only update
 
 The current Docker adapter uses the official per-Worker login and the account default model. The custom provider route was removed. Earlier gateway diagnostics below are retained only as historical evidence. No gateway entitlement is needed for a Qoder subscription Worker.
 
