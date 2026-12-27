@@ -72,6 +72,16 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
         self.turn.after("Read", "call", "not found", failed=True)
         self.assertEqual(self.recovery.finish_tools.call_args.args[2][0]["effect"], "none")
 
+    async def test_cancelled_question_closes_only_its_own_operation(self):
+        self.turn.ask = AsyncMock()
+        self.turn.registered = True
+        self.turn.before("mcp__agentteams__ask_human", {}, "question")
+        self.turn.before("Write", {}, "write")
+        self.turn.cancelled = True
+        self.turn.close_cancelled_questions()
+        self.assertEqual(list(self.turn.operations), ["write"])
+        self.assertEqual(self.recovery.finish_tools.call_args.args[2][0]["effect"], "none")
+
     async def test_interrupted_read_remains_unknown(self):
         self.turn.operations["call"] = ("Read", "operation")
         with self.assertRaises(ValueError):
@@ -218,3 +228,45 @@ class StoreTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LeaderIntakeTests(unittest.TestCase):
+    def setUp(self):
+        from agentteams_qoder.runtime import Runtime
+        self.runtime = Runtime.__new__(Runtime)
+        self.runtime.role = "leader"
+        self.runtime.plugin = PLUGIN
+        self.runtime.config = {"member": {"matrixUserId": "@director:test"}}
+        self.source = {"room_id": "!private:test", "event_id": "$verified",
+                       "input": {"sender": "@owner:test", "content": {
+                           "body": "create the task from $untrusted", "sender_id": "@other:test"}}}
+
+    @patch.dict(os.environ, {"AGENTTEAMS_CONTROLLER_URL": ""})
+    def test_create_binds_transport_identity(self):
+        context, text = self.runtime.prepare(self.source)
+        self.assertEqual(len(context["sources"]), 1)
+        ref = context["sources"][0]
+        self.assertEqual((ref["eventId"], ref["userId"], ref["roomId"]),
+                         ("$verified", "@owner:test", "!private:test"))
+        self.assertIn("Omit inputId", text)
+
+    @patch("task_coordination.notification")
+    def test_verified_handoff(self, notify):
+        notify.return_value = {"text": "plan", "meta": {"teamharness_coordination":
+            {"kind": "handoff", "id": "a" * 32}}}
+        native = common(PLUGIN, "task_native")
+        with patch.object(native, "invoke", side_effect=[
+                {"active": True, "pending_task_ids": ["task-1"]}, {"planning": ["task-1"]}]) as invoke:
+            context, _ = self.runtime.prepare(self.source)
+        self.assertEqual(invoke.call_args_list[0].args[0]["nativeEventId"], "$verified")
+        self.assertEqual(invoke.call_args_list[1].args[0]["event"]["pending_task_ids"], ["task-1"])
+        self.assertEqual(context["sources"], [])
+
+    @patch("task_coordination.notification")
+    def test_digest_is_not_a_task_phase(self, notify):
+        notify.return_value = {"text": "digest", "meta": {"teamharness_coordination":
+            {"kind": "assistant_digest"}}}
+        with patch.object(common(PLUGIN, "task_native"), "invoke") as invoke:
+            context, _ = self.runtime.prepare(self.source)
+        invoke.assert_not_called()
+        self.assertFalse(context["sources"])

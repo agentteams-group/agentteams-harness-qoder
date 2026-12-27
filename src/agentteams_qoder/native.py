@@ -1,6 +1,7 @@
 """Bind actual Qoder tools to the public Task bridge and operation journal."""
 import asyncio
 import json
+import os
 from pathlib import Path
 
 from .core import common
@@ -99,6 +100,18 @@ class NativeTurn:
             return {}
         if any(self.context.get(key) for key in ("planning", "review", "completion")):
             raise ValueError("This coordination phase permits only the registered public Task tool")
+        if os.getenv("AGENTTEAMS_QODER_SUBSCRIPTION") == "1" and name != ASK_TOOL:
+            if name not in FILE_WRITES | {"Read"}:
+                raise ValueError("Unsupported account tool")
+            roots = [Path(os.environ["TEAMHARNESS_WORKSPACE"]).resolve()]
+            prepared = self.context.get("context") or {}
+            roots.extend(Path(prepared[k]).resolve() for k in ("outputDirectory", "scratchDirectory") if prepared.get(k))
+            if name == "Read":
+                roots.extend(Path(i["directory"]).resolve() for i in prepared.get("inputs", [])
+                             if i.get("readOnly") and i.get("directory"))
+            path = Path(arguments["file_path"])
+            if not path.is_absolute() or not any(path.resolve().is_relative_to(root) for root in roots):
+                raise ValueError("Use a file within your workspace or Task")
         if name == "Bash" and arguments.get("run_in_background"):
             raise ValueError("Background commands require an asynchronous terminal receipt adapter")
         if name in FILE_WRITES and self.context.get("execution"):
@@ -129,7 +142,11 @@ class NativeTurn:
             return
         if call_id not in self.operations or self.operations[call_id][0] != name:
             raise ValueError("Native terminal receipt does not match an admitted tool")
-        if interrupted or (failed and name not in READ_ONLY):
+        question = name == ASK_TOOL and self.registered and self.ask
+        if question and (failed or interrupted):
+            # The in-process question has no file or external tool effect.
+            failed, interrupted = True, False
+        if interrupted or (failed and name not in READ_ONLY and not question):
             raise ValueError("Tool side effects are unknown; retain the operation for verification")
         if name == "Bash" and (not isinstance(response, dict) or response.get("kind") != "completed"
                 or response.get("interrupted") is not False or type(response.get("exitCode")) is not int):
@@ -143,6 +160,13 @@ class NativeTurn:
         else:
             self.matrix.message_finish_tools(self.identity, operation, [result])
         del self.operations[call_id]
+
+    def close_cancelled_questions(self):
+        # The SDK may omit PostToolUse when an interrupt ends a human wait.
+        if self.cancelled and self.registered and self.ask:
+            for call_id, (name, _) in list(self.operations.items()):
+                if name == ASK_TOOL:
+                    self.after(name, call_id, "Question cancelled", failed=True)
 
     def permission_denied(self, name, call_id, reason):
         if call_id in self.denied_before or (name == TASK_TOOL and self.registered):

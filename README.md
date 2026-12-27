@@ -17,6 +17,21 @@ The initial Core registration is on [`codex/qoder-harness-20261124`](https://git
 - Export actual SDK assistant-response and native tool-hook spans over OTLP HTTP when enabled. Keep prompt and tool bodies out of exported spans. Token counts come only from SDK usage; missing counts are not manufactured. Collector verification remains open.
 - Publish native thinking and tool progress as shared `org.agentteams.run` blocks. Tool completion edits preserve the original call ID, parameters and start time. Progress is marked `org.agentteams.progress_only` so it cannot reopen another Agent's work.
 
+## Qoder account subscription on Docker
+
+Build against Core with `qoder-subscription` support, including its Worker CRD
+and shared libraries. Set `AGENTTEAMS_QODER_SUBSCRIPTION_IMAGE` on the
+Controller. Choose Qoder account subscription in Dashboard or ask for a
+Qoder subscription Worker in a private Manager conversation. Open the link
+on your phone and confirm on qoder.com. If the page has expired, request a
+new link in the same card. Only the latest attempt can finish.
+
+The bundled CLI owns sign-in. Each Worker UID has a private Docker volume.
+Account mode uses the account default model (`auto`) directly. Signing out
+stops the Worker process and deletes its local profile. It does not revoke
+other devices or cancel billing. Shell tools are disabled in this mode.
+File tools are restricted to workspace and prepared Task paths.
+
 ## Authentication and Higress routing
 
 Qoder authentication is separate from your AT gateway consumer token. Inject `QODER_SERVICE_ACCOUNT_KEY` or `QODER_PERSONAL_ACCESS_TOKEN` through deployment secrets. If both exist, Service Account takes precedence. Do not put real values in a Worker YAML, image, source file or test output.

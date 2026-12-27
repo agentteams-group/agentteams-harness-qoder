@@ -23,6 +23,8 @@ def load(path):
     matrix = projected["channels"]["matrix"]
     if matrix.get("encryption") is not False:
         raise ValueError("Qoder raw Matrix transport requires encryption=false")
+    if os.getenv("AGENTTEAMS_QODER_SUBSCRIPTION") == "1":
+        return record, role, matrix, {"model": "auto", "api_key": os.getenv("AGENTTEAMS_MCP_CONSUMER", ""), "url": ""}
     provider = projected["models"]["providers"]["agentteams-gateway"]
     selected = projected["agents"]["defaults"]["model"]["primary"].split("/", 1)[1]
     return record, role, matrix, {"model": selected, "api_key": provider["apiKey"], "url": provider["baseUrl"]}
@@ -31,6 +33,9 @@ def load(path):
 def instructions(record, role, plugin, member_home):
     plugin, member_home = Path(plugin).resolve(), Path(member_home)
     sections = []
+    if os.getenv("AGENTTEAMS_QODER_SUBSCRIPTION") == "1":
+        sections.append(f"Your workspace is {member_home / 'workspace'}. Use absolute paths for Read, Write and Edit. "
+                        "Use the prepared output directory for Task deliverables. Shell commands are unavailable.")
     if record.get("team"):
         sections.extend([(plugin / "prompts/team/TEAMS.md").read_text(),
                          (plugin / f"prompts/agent/{role}.md").read_text()])
@@ -85,6 +90,8 @@ def authentication():
 
 
 def gateway_options(projected):
+    if os.getenv("AGENTTEAMS_QODER_SUBSCRIPTION") == "1":
+        return {"model": None, "settings": {}, "env": {}}
     route = os.getenv("QODER_MODEL_ROUTE", "gateway")
     if route == "account":
         return {"model": os.getenv("QODER_ACCOUNT_MODEL") or "auto", "settings": {}, "env": {}}
@@ -112,7 +119,9 @@ def external_mcp(record, gateway_key):
             raise ValueError("Qoder requires a declared HTTP/SSE MCP endpoint")
         headers = {}
         gateway = record.get("desired", {}).get("model", {}).get("gatewayUrl", "")
-        if gateway and urlsplit(server["url"]).netloc == urlsplit(gateway).netloc:
+        if os.getenv("AGENTTEAMS_QODER_SUBSCRIPTION") == "1":
+            gateway = os.getenv("AGENTTEAMS_AI_GATEWAY_URL", "")
+        if gateway and gateway_key and urlsplit(server["url"]).scheme == urlsplit(gateway).scheme and urlsplit(server["url"]).netloc == urlsplit(gateway).netloc:
             headers["Authorization"] = "Bearer " + gateway_key
         servers[name] = {"type": transport, "url": server["url"], "headers": headers}
     return servers

@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import tempfile
 import threading
 import time
 from urllib.parse import quote
@@ -13,12 +14,23 @@ import uuid
 
 from .config import authentication, external_mcp, gateway_options, instructions, load
 from .core import common
-from .native import ASK_TOOL, NativeTurn, TASK_TOOL
+from .native import ASK_TOOL, FILE_WRITES, NativeTurn, TASK_TOOL
 from .display import TurnDisplay
 from .questions import form_answer, form_questions, validate_answers
 from .sessions import SessionStore
 from .transport import MatrixClient, allowed
 from .telemetry import NativeTrace, configure
+
+
+async def model_enabled(client, selected):
+    models = await client.get_available_models()
+    if selected is None:
+        # A Team account can expose only organization-specific mode IDs.
+        # Ask the CLI which default it resolved, without overriding routing.
+        selected = (await client.get_context_usage()).get("model")
+        if not selected:
+            return False
+    return any(m.get("value") == selected and m.get("isEnabled") for m in models)
 
 
 class Runtime:
@@ -35,7 +47,8 @@ class Runtime:
         self.config, self.role, matrix, self.model = load(self.path)
         self.client = MatrixClient(matrix)
         self.inbox = RawWorkerSync(self.matrix, self.client, self.config["member"]["matrixUserId"],
-                                    self.classify, self.observe_rooms)
+                                    self.classify, self.observe_rooms,
+                                    event_types=("m.room.message", "org.agentteams.coordination"))
         self.joined = set()
         self.rooms_loaded = False
         self.active = None
@@ -59,6 +72,8 @@ class Runtime:
         if packet:
             coordination = packet["meta"]["teamharness_coordination"]
             return ("task_notification", coordination["task_id"]) if coordination["kind"] == "task_assigned" else ("message", None)
+        if event.get("type", "m.room.message") != "m.room.message":
+            return None
         content = event.get("content") or {}
         body = content.get("body")
         verb = re.sub(r"^(?:@\S+\s+)+", "", body.strip()).partition(" ")[0] if isinstance(body, str) else ""
@@ -115,6 +130,12 @@ class Runtime:
                     await native.display.tool(name, context.tool_use_id, result="Approval " + status, failed=True, finished=True)
         return PermissionResultAllow(updated_input=arguments) if status == "approved" else PermissionResultDeny(message="Approval " + status)
 
+    @property
+    def config_dir(self):
+        if os.getenv("AGENTTEAMS_QODER_SUBSCRIPTION") == "1":
+            return os.environ["QODER_CONFIG_DIR"]
+        return str(self.home / ".qoder")
+
     async def check_gateway(self):
         """Check the configured native model without sending an inference request."""
         from qoder_agent_sdk import QoderAgentOptions, QoderSDKClient
@@ -124,10 +145,11 @@ class Runtime:
         gateway = gateway_options(self.model)
         options = QoderAgentOptions(auth=authentication(), cwd=self.home / "workspace", tools=[], setting_sources=[],
             model=gateway["model"], settings=gateway["settings"],
-            env={**gateway["env"], "QODER_CONFIG_DIR": str(self.home / ".qoder")})
+            env={**gateway["env"], "QODER_CONFIG_DIR": self.config_dir})
         async with QoderSDKClient(options=options) as client:
-            models = await client.get_available_models()
-            if not any(model.get("value") == gateway["model"] and model.get("isEnabled") for model in models):
+            if not await model_enabled(client, gateway["model"]):
+                if os.getenv("AGENTTEAMS_QODER_SUBSCRIPTION") == "1":
+                    raise ValueError("Qoder did not enable the account default model")
                 raise ValueError("Qoder did not enable the projected gateway model")
         self.gateway_ready = True
 
@@ -331,12 +353,13 @@ class Runtime:
                                   self.config["member"]["matrixUserId"], event_id=source["event_id"])
         if packet:
             event = dict(packet["meta"]["teamharness_coordination"])
-            admission = common(self.plugin, "task_native").invoke({"operation": "admit_event",
-                "eventId": event["id"], "nativeEventId": source["event_id"]})
-            if admission.get("active") is not True:
-                raise ValueError("Coordination phase is no longer active")
-            if event["kind"] == "handoff":
-                event["pending_task_ids"] = admission.get("pending_task_ids")
+            if event["kind"] in ("handoff", "task_submitted", "main_task_ready"):
+                admission = common(self.plugin, "task_native").invoke({"operation": "admit_event",
+                    "eventId": event["id"], "nativeEventId": source["event_id"]})
+                if admission.get("active") is not True:
+                    raise ValueError("Coordination phase is no longer active")
+                if event["kind"] == "handoff":
+                    event["pending_task_ids"] = admission.get("pending_task_ids")
             text = packet["text"]
         elif recovered:
             task = recovered["task"]
@@ -345,12 +368,21 @@ class Runtime:
                      "delivery_id": task.get("notifyTxn")}
         else:
             event = None
-        if event:
+        if event and event["kind"] != "assistant_digest":
             prepared = common(self.plugin, "task_native").invoke({"operation": "prepare_event", "event": event})
             if prepared.get("ok") is False:
                 raise ValueError("Task preparation is not available")
             context.update(prepared)
             text += "\n\n" + prepared.get("fact", "") + "\n" + json.dumps(common(self.plugin,"task_context").model_context(prepared.get("context") or {}), ensure_ascii=False)
+        elif not event and self.role in ("team_leader", "leader") and source["event_id"].startswith("$"):
+            native = common(self.plugin, "task_native")
+            context.update(role=native.native_role(self.role), sourceRoom=source["room_id"])
+            context["sources"] = native.invoke({"operation": "sources", "meta": {
+                "event_id": source["event_id"], "room_id": source["room_id"],
+                "sender_id": source["input"]["sender"]}})
+            if os.getenv("AGENTTEAMS_CONTROLLER_URL"):
+                context.update(native.invoke({"operation": "room_context", "room": source["room_id"]}))
+            text += "\nThe current input is bound automatically. Omit inputId when creating its task."
         return context, text
 
     async def execute(self, source, identity, *, recovered=None):
@@ -427,14 +459,24 @@ class Runtime:
 
         async def resolve_model(_context):
             trace.model_start(_context)
-            return {"model": gateway["model"]}
+            return {} if gateway["model"] is None else {"model": gateway["model"]}
 
         tools = [] if any(context.get(key) for key in ("planning", "review", "completion")) else ["Read", "Write", "Edit", "Bash", "Glob", "Grep"]
+        if os.getenv("AGENTTEAMS_QODER_SUBSCRIPTION") == "1":
+            tools = [tool for tool in tools if tool in FILE_WRITES or tool == "Read"]
         answer = None
         failed = True
+        prompt_file = None
         try:
+            prompt = instructions(self.config, self.role, self.plugin, self.home) + "\nYour public Task tool is " + TASK_TOOL
+            # Linux limits a single exec argument to 32 pages, including the NUL.
+            if len(prompt.encode("utf-8")) >= 128 * 1024:
+                prompt_file = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8")
+                prompt_file.write(prompt)
+                prompt_file.flush()
+                prompt = {"type": "file", "path": prompt_file.name}
             options = QoderAgentOptions(cwd=(context.get("context") or {}).get("outputDirectory") or str(self.home / "workspace"),
-                system_prompt=instructions(self.config, self.role, self.plugin, self.home) + "\nYour public Task tool is " + TASK_TOOL,
+                system_prompt=prompt,
                 tools=tools, mcp_servers={"agentteams": native.server(), **(external_mcp(self.config, self.model["api_key"]) if tools else {})},
                 allowed_tools=[TASK_TOOL, ASK_TOOL], disallowed_tools=["Task", "Agent", "TaskOutput", "TaskStop"],
                 strict_mcp_config=True, setting_sources=[], permission_mode="default", auth=authentication(),
@@ -443,12 +485,13 @@ class Runtime:
                        ("PreToolUse", "PostToolUse", "PostToolUseFailure", "PermissionDenied")} | {"Stop": [HookMatcher(hooks=[native.stop])]},
                 resolve_model=resolve_model, session_store=self.store, session_store_flush="eager",
                 model=gateway["model"], settings=gateway["settings"],
-                env={**gateway["env"], "QODER_CONFIG_DIR": str(self.home / ".qoder")},
+                env={**gateway["env"], "QODER_CONFIG_DIR": self.config_dir},
                 resume=resume, session_id=None if resume else session_id, max_turns=50)
             self.store.committed = committed
             async with QoderSDKClient(options=options) as client:
-                models = await client.get_available_models()
-                if not any(model.get("value") == gateway["model"] and model.get("isEnabled") for model in models):
+                if not await model_enabled(client, gateway["model"]):
+                    if os.getenv("AGENTTEAMS_QODER_SUBSCRIPTION") == "1":
+                        raise RuntimeError("Qoder did not enable the account default model")
                     raise RuntimeError("Qoder did not enable the projected OpenAI-compatible gateway model; "
                                        "check Qoder SDK custom-endpoint support and account permissions")
                 self.gateway_ready = True
@@ -484,6 +527,8 @@ class Runtime:
                     for entry in active["inputs"].values():
                         if entry["stop"]:
                             await self.retire_control(entry["source"], operation=entry["operation"], identity=entry["identity"], result="Native interruption reached its terminal response")
+                    async with native.lock:
+                        await asyncio.to_thread(native.close_cancelled_questions)
                     if native.operations:
                         await display.status("unavailable")
                         raise ValueError("An interrupted tool requires authoritative verification")
@@ -514,6 +559,8 @@ class Runtime:
             failed = False
             return answer
         finally:
+            if prompt_file is not None:
+                prompt_file.close()
             active["accepting"] = False
             try:
                 await display.close(failed=failed)
@@ -624,7 +671,9 @@ class Runtime:
                 if running and running.done():
                     try:
                         running.result()
-                    except (Exception, asyncio.CancelledError) as error:
+                    except asyncio.CancelledError:
+                        event("turn.cancelled")
+                    except Exception as error:
                         event("turn.failed", error_type=type(error).__name__, error=str(error))
                     running = None
                 if not running:

@@ -39,3 +39,25 @@ Recorded 2026-11-24. These results are separate evidence layers, not a productio
 - Linux amd64 packaging, formal publication and live deployment evidence. The local arm64 image checks above do not establish these layers.
 
 Until those gates pass, describe this repository as an experimental adapter and Core registration candidate. Do not claim full Harness admission, production readiness or an independently published image release.
+
+## Docker account candidate, 2026-12-27
+
+Tested the Linux arm64 CLI 1.1.79 bundled in SDK 1.0.17 on a local QA
+image with Python 3.11. The release Dockerfile uses a different base.
+The private Manager card and five separate Worker logins succeeded.
+Account selection used the signed-in default. Sending the literal model
+name `auto` failed on the tested organization account. Container replacement
+retained the Worker login. A human-approved write, supplement, stop during
+approval, cancellation of a question, and a private file delivery were
+exercised. The delivered 15 bytes matched the original requirement.
+A trace was visible through the Controller. Full trace coverage is pending.
+
+The website templates were imported from agentteams-group/agentteams-group.github.io
+at 47d7c9eb85e6992da681c571e16e2d661f8f566f. One role per team used Qoder,
+with Codex gateway teammates. The debate completed three rounds and returned
+the verdict to the originating private room. The PPT writer and development
+analyst submitted their work. The video director needed a file-backed system
+prompt and a verified source binding before creating a task. Coordination
+event handling still needs a live recheck. The storage outage interrupted
+the run. These observations do not certify all four teams or a frozen
+candidate. Retain failures and rerun the admission matrix before promotion.
