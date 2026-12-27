@@ -1,24 +1,38 @@
 """Qoder SDK execution with Controller-owned input, Task and reply recovery."""
 import asyncio
+from copy import copy
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import re
+import tempfile
 import threading
 import time
 from urllib.parse import quote
 import uuid
 
-from .config import authentication, external_mcp, gateway_options, instructions, load
+from .config import authentication, external_mcp, instructions, load
 from .core import common
-from .native import ASK_TOOL, NativeTurn, TASK_TOOL
+from .native import ASK_TOOL, FILE_WRITES, NativeTurn, TASK_TOOL
 from .display import TurnDisplay
+from .digest import Digest, PROMPT as DIGEST_PROMPT
 from .questions import form_answer, form_questions, validate_answers
 from .sessions import SessionStore
-from .transport import MatrixClient, allowed
+from .transport import MatrixClient, allowed, personal_room
 from .telemetry import NativeTrace, configure
+
+
+async def model_enabled(client):
+    models = await client.get_available_models()
+    # A Team account can expose only organization-specific mode IDs.
+    selected = (await client.get_context_usage()).get("model")
+    return bool(selected) and any(m.get("value") == selected and m.get("isEnabled") for m in models)
+
+
+class RetiredPhase(Exception):
+    """Core confirmed this notification no longer owns an active phase."""
 
 
 class Runtime:
@@ -35,13 +49,15 @@ class Runtime:
         self.config, self.role, matrix, self.model = load(self.path)
         self.client = MatrixClient(matrix)
         self.inbox = RawWorkerSync(self.matrix, self.client, self.config["member"]["matrixUserId"],
-                                    self.classify, self.observe_rooms)
+                                    self.classify, self.observe_rooms,
+                                    event_types=("m.room.message", "org.agentteams.coordination"))
         self.joined = set()
         self.rooms_loaded = False
+        self.running = {}
         self.active = None
         self.pending_requests = {}
         self.last_sync = 0
-        self.gateway_ready, self.last_gateway_check = False, 0
+        self.model_ready, self.last_model_check = False, 0
         self.telemetry = configure()
         prefix = os.environ["AGENTTEAMS_STORAGE_PREFIX"].rstrip("/")
         member = self.config["member"]["runtimeName"]
@@ -59,6 +75,8 @@ class Runtime:
         if packet:
             coordination = packet["meta"]["teamharness_coordination"]
             return ("task_notification", coordination["task_id"]) if coordination["kind"] == "task_assigned" else ("message", None)
+        if event.get("type", "m.room.message") != "m.room.message":
+            return None
         content = event.get("content") or {}
         body = content.get("body")
         verb = re.sub(r"^(?:@\S+\s+)+", "", body.strip()).partition(" ")[0] if isinstance(body, str) else ""
@@ -86,11 +104,22 @@ class Runtime:
     async def permission(self, name, arguments, context):
         from qoder_agent_sdk import PermissionResultAllow, PermissionResultDeny
 
-        if not self.active or not context.tool_use_id:
+        if not self.active or self.active.get("internalDigest") or not context.tool_use_id:
             return PermissionResultDeny(message="No active native tool identity")
         native = self.active["native"]
         prepared = native.context.get("context") or {}
-        if native.context.get("execution") and name in {"Read", "Glob", "Grep", "Write", "Edit"}:
+        # Keep the SDK's default permission mode and PreToolUse path checks.
+        # Only the host decision is automated. Questions remain separate.
+        from runtime_control import approval_mode, mcp_approval
+        if name in {"Read", "Glob", "Grep", "Write", "Edit", "Bash"}:
+            mode = approval_mode(self.config)
+        elif name.startswith("mcp__") and name.count("__") == 2 and name not in {TASK_TOOL, ASK_TOOL}:
+            mode = mcp_approval(self.config, name.split("__")[1])
+        else:
+            mode = "ask"
+        if mode == "allow":
+            return PermissionResultAllow(updated_input=arguments)
+        if mode is None and native.context.get("execution") and name in {"Read", "Glob", "Grep", "Write", "Edit"}:
             output = Path(prepared["outputDirectory"]).resolve()
             path = (output / (arguments.get("file_path") or arguments.get("path") or ".")).resolve()
             if name in {"Write", "Edit"}:
@@ -115,21 +144,24 @@ class Runtime:
                     await native.display.tool(name, context.tool_use_id, result="Approval " + status, failed=True, finished=True)
         return PermissionResultAllow(updated_input=arguments) if status == "approved" else PermissionResultDeny(message="Approval " + status)
 
-    async def check_gateway(self):
+    @property
+    def config_dir(self):
+        return os.environ["QODER_CONFIG_DIR"]
+
+
+    async def check_model(self):
         """Check the configured native model without sending an inference request."""
         from qoder_agent_sdk import QoderAgentOptions, QoderSDKClient
 
-        self.gateway_ready = False
-        self.last_gateway_check = time.monotonic()
-        gateway = gateway_options(self.model)
+        self.model_ready = False
+        self.last_model_check = time.monotonic()
         options = QoderAgentOptions(auth=authentication(), cwd=self.home / "workspace", tools=[], setting_sources=[],
-            model=gateway["model"], settings=gateway["settings"],
-            env={**gateway["env"], "QODER_CONFIG_DIR": str(self.home / ".qoder")})
+            model=None, settings={},
+            env={"QODER_CONFIG_DIR": self.config_dir})
         async with QoderSDKClient(options=options) as client:
-            models = await client.get_available_models()
-            if not any(model.get("value") == gateway["model"] and model.get("isEnabled") for model in models):
-                raise ValueError("Qoder did not enable the projected gateway model")
-        self.gateway_ready = True
+            if not await model_enabled(client):
+                raise ValueError("Qoder did not enable the account default model")
+        self.model_ready = True
 
     async def human_request(self, kind, native_id, tool, *, parameters="", risk_details="", questions=None, validator=None, signal=None):
         active = self.active
@@ -192,6 +224,8 @@ class Runtime:
                 "isError": status != "answered"}
 
     async def elicitation(self, request):
+        if self.active and self.active.get("internalDigest"):
+            return {"action": "cancel"}
         if request.get("mode", "form") != "form":
             return {"action": "cancel"}  # URL authorization is not a form answer.
         schema = request.get("requestedSchema") or {}
@@ -331,12 +365,15 @@ class Runtime:
                                   self.config["member"]["matrixUserId"], event_id=source["event_id"])
         if packet:
             event = dict(packet["meta"]["teamharness_coordination"])
-            admission = common(self.plugin, "task_native").invoke({"operation": "admit_event",
-                "eventId": event["id"], "nativeEventId": source["event_id"]})
-            if admission.get("active") is not True:
-                raise ValueError("Coordination phase is no longer active")
-            if event["kind"] == "handoff":
-                event["pending_task_ids"] = admission.get("pending_task_ids")
+            if event["kind"] in ("handoff", "task_submitted", "main_task_ready"):
+                admission = common(self.plugin, "task_native").invoke({"operation": "admit_event",
+                    "eventId": event["id"], "nativeEventId": source["event_id"]})
+                if admission.get("active") is not True:
+                    if any(admission.get(k) is True for k in ("settled", "reused", "replaced", "failed")):
+                        raise RetiredPhase()
+                    raise ValueError("Coordination phase is no longer active")
+                if event["kind"] == "handoff":
+                    event["pending_task_ids"] = admission.get("pending_task_ids")
             text = packet["text"]
         elif recovered:
             task = recovered["task"]
@@ -350,27 +387,50 @@ class Runtime:
             if prepared.get("ok") is False:
                 raise ValueError("Task preparation is not available")
             context.update(prepared)
+            if event["kind"] == "assistant_digest":
+                if self.role != "leader":
+                    raise ValueError("Only a Leader can handle team reminders")
+                context["internalDigest"] = Digest(self.recovery.request, packet["meta"], source["room_id"])
+            if prepared.get("planning"):
+                text += "\nPlan these admitted tasks with an overview: " + json.dumps(prepared["planning"])
             text += "\n\n" + prepared.get("fact", "") + "\n" + json.dumps(common(self.plugin,"task_context").model_context(prepared.get("context") or {}), ensure_ascii=False)
+        elif self.role in ("team_leader", "leader") and source["event_id"].startswith("$"):
+            native = common(self.plugin, "task_native")
+            context.update(role=native.native_role(self.role), sourceRoom=source["room_id"])
+            context["sources"] = native.invoke({"operation": "sources", "meta": {
+                "event_id": source["event_id"], "room_id": source["room_id"],
+                "sender_id": source["input"]["sender"]}})
+            if os.getenv("AGENTTEAMS_CONTROLLER_URL"):
+                room_context = native.invoke({"operation": "room_context", "room": source["room_id"]})
+                context.update(room_context)
+                if room_context.get("context"):
+                    visible = common(self.plugin, "task_context").model_context(room_context["context"])
+                    text += "\n" + room_context.get("fact", "") + "\n" + json.dumps(visible, ensure_ascii=False)
+            text += "\nThe current input is bound automatically. Omit inputId when creating its task."
         return context, text
 
     async def execute(self, source, identity, *, recovered=None):
         from qoder_agent_sdk import QoderAgentOptions, QoderSDKClient, HookMatcher, ResultMessage, AssistantMessage, UserMessage
         from worker_sessions import WorkerSessions
 
-        gateway = gateway_options(self.model)
         context, text = await asyncio.to_thread(self.prepare, source, recovered=recovered)
+        digest = context.pop("internalDigest", None)
         kind = "task" if recovered else "message"
         native = NativeTurn(self.plugin, context, recovery=self.recovery, matrix=self.matrix, kind=kind, identity=identity, ask=self.ask)
         await asyncio.to_thread(native.admit)
+        if digest:
+            text = await asyncio.to_thread(digest.prepare)
+            if text is None:
+                return "NO_REPLY"
         work = {"kind": "task", "team_id": identity["team_id"], "task_id": identity["task_id"]} if recovered else {"kind": "message", "event_key": identity["event_key"]}
         sessions = WorkerSessions("qoder", recovery=self.recovery)
         view = await asyncio.to_thread(sessions.load, work)
         config_generation = view["config_generation"]
         cache = view.get("cache") or {}
         resume = cache.get("native_ref")
-        if not sessions.usable(view, resume, self.store.digest(resume)):
+        if digest or not sessions.usable(view, resume, self.store.digest(resume)):
             resume = None
-        if not resume and not recovered and source["event_id"].startswith("$"):
+        if not digest and not resume and not recovered and source["event_id"].startswith("$"):
             from worker_matrix_raw import raw_room_history, room_history_context
             history = await asyncio.to_thread(raw_room_history, self.client, self.matrix,
                 self.config["member"]["matrixUserId"], source["room_id"], source["event_id"],
@@ -384,14 +444,14 @@ class Runtime:
         trace_token = attach(trace.parent) if trace.parent else None
         peers = {member.get("matrixUserId") for member in self.config.get("team", {}).get("members", [])}
         requester = source["input"]["sender"]
-        human = requester if source["room_id"] == self.config["member"].get("personalRoomId") and requester not in peers else None
+        human = requester if personal_room(self.config, source["room_id"]) and requester not in peers else None
         scoped = any(context.get(key) for key in ("planning", "execution", "review", "completion"))
-        direct = kind == "message" and human is not None and not scoped
+        direct = not digest and kind == "message" and human is not None and not scoped
         policy = self.config.get("desired", {}).get("channels", {}).get("matrix", {})
         display = TurnDisplay(self.client, source, direct=direct, thinking=not scoped and policy.get("show_thinking", True),
                               tools=not policy.get("filter_tool_messages", False))
-        native.display = display
-        active = {"run": source["event_id"], "room": source["room_id"], "sender": requester,
+        native.display = None if digest else display
+        active = {"internalDigest": bool(digest), "run": source["event_id"], "room": source["room_id"], "sender": requester,
                   "human": human, "cancelled": False, "kind": kind, "identity": identity,
                   "session": session_id, "direct": direct, "display": display, "native": native,
                   "lock": asyncio.Lock(), "inputs": {}, "accepting": True}
@@ -427,42 +487,49 @@ class Runtime:
 
         async def resolve_model(_context):
             trace.model_start(_context)
-            return {"model": gateway["model"]}
+            return {}
 
-        tools = [] if any(context.get(key) for key in ("planning", "review", "completion")) else ["Read", "Write", "Edit", "Bash", "Glob", "Grep"]
+        tools = [] if digest or any(context.get(key) for key in ("planning", "review", "completion")) else ["Read", "Write", "Edit"]
         answer = None
         failed = True
+        prompt_file = None
         try:
+            prompt = DIGEST_PROMPT if digest else await asyncio.to_thread(instructions, self.config, self.role, self.plugin, self.home) + "\nYour public Task tool is " + TASK_TOOL
+            # Linux limits a single exec argument to 32 pages, including the NUL.
+            if len(prompt.encode("utf-8")) >= 128 * 1024:
+                prompt_file = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8")
+                prompt_file.write(prompt)
+                prompt_file.flush()
+                prompt = {"type": "file", "path": prompt_file.name}
             options = QoderAgentOptions(cwd=(context.get("context") or {}).get("outputDirectory") or str(self.home / "workspace"),
-                system_prompt=instructions(self.config, self.role, self.plugin, self.home) + "\nYour public Task tool is " + TASK_TOOL,
-                tools=tools, mcp_servers={"agentteams": native.server(), **(external_mcp(self.config, self.model["api_key"]) if tools else {})},
-                allowed_tools=[TASK_TOOL, ASK_TOOL], disallowed_tools=["Task", "Agent", "TaskOutput", "TaskStop"],
+                system_prompt=prompt,
+                tools=tools, mcp_servers={} if digest else {"agentteams": native.server(), **(external_mcp(self.config, self.model["api_key"]) if tools else {})},
+                allowed_tools=[] if digest else [TASK_TOOL, ASK_TOOL], disallowed_tools=["Task", "Agent", "TaskOutput", "TaskStop"],
                 strict_mcp_config=True, setting_sources=[], permission_mode="default", auth=authentication(),
                 can_use_tool=self.permission, on_elicitation=self.elicitation, include_partial_messages=True,
                 hooks={name: [HookMatcher(hooks=[native.hook])] for name in
                        ("PreToolUse", "PostToolUse", "PostToolUseFailure", "PermissionDenied")} | {"Stop": [HookMatcher(hooks=[native.stop])]},
                 resolve_model=resolve_model, session_store=self.store, session_store_flush="eager",
-                model=gateway["model"], settings=gateway["settings"],
-                env={**gateway["env"], "QODER_CONFIG_DIR": str(self.home / ".qoder")},
+                model=None, settings={},
+                env={"QODER_CONFIG_DIR": self.config_dir},
                 resume=resume, session_id=None if resume else session_id, max_turns=50)
             self.store.committed = committed
             async with QoderSDKClient(options=options) as client:
-                models = await client.get_available_models()
-                if not any(model.get("value") == gateway["model"] and model.get("isEnabled") for model in models):
-                    raise RuntimeError("Qoder did not enable the projected OpenAI-compatible gateway model; "
-                                       "check Qoder SDK custom-endpoint support and account permissions")
-                self.gateway_ready = True
+                if not await model_enabled(client):
+                    raise RuntimeError("Qoder did not enable the account default model")
+                self.model_ready = True
                 active["client"] = client
                 self.active = active
-                status = await client.get_mcp_status()
+                status = {} if digest else await client.get_mcp_status()
                 registered = [tool for server in status.get("mcpServers", []) if server.get("name") == "agentteams"
                               for tool in server.get("tools", [])]
-                if not any(tool.get("name") in {"task", TASK_TOOL} for tool in registered):
+                if not digest and not any(tool.get("name") in {"task", TASK_TOOL} for tool in registered):
                     raise ValueError("Qoder did not discover the registered public Task tool")
                 await display.status("running")
                 await client.query(text, message_uuid=prompt_id)
                 async for message in client.receive_messages():
-                    await display.message(message)
+                    if not digest:
+                        await display.message(message)
                     if isinstance(message, UserMessage) and message.uuid in active["inputs"]:
                         active["inputs"][message.uuid]["consumed"] = True
                     if isinstance(message, AssistantMessage):
@@ -484,6 +551,8 @@ class Runtime:
                     for entry in active["inputs"].values():
                         if entry["stop"]:
                             await self.retire_control(entry["source"], operation=entry["operation"], identity=entry["identity"], result="Native interruption reached its terminal response")
+                    async with native.lock:
+                        await asyncio.to_thread(native.close_cancelled_questions)
                     if native.operations:
                         await display.status("unavailable")
                         raise ValueError("An interrupted tool requires authoritative verification")
@@ -500,7 +569,7 @@ class Runtime:
                 raise ValueError("Qoder ended with an unverified native tool operation")
             if native.complete and not self.store.has_task_receipt(session_id, native.terminal_call_id, native.completion["receiptId"]):
                 raise ValueError("Qoder did not persist its native terminal Task receipt")
-            if any(context.get(key) for key in ("execution", "planning", "review", "completion")) and not native.complete:
+            if native.needs_task_receipt() and not native.complete:
                 raise ValueError("Qoder ended without a confirmed public Task receipt")
             for entry in active["inputs"].values():
                 if not entry["committed"] or not entry["consumed"]:
@@ -508,15 +577,21 @@ class Runtime:
                 await self.retire_control(entry["source"], operation=entry["operation"], identity=entry["identity"], result="Supplement committed and consumed in the native session")
             # Retain native cache only for the snapshot actually represented at
             # input admission. Changed Task checkpoints cause a fresh session.
-            if view["config_generation"] == config_generation:
+            if digest:
+                await asyncio.to_thread(native.admit)
+                await asyncio.to_thread(digest.finish, answer)
+            elif view["config_generation"] == config_generation:
                 await asyncio.to_thread(sessions.remember, work, view, identity, session_id,
                                         self.store.digest(session_id), int(time.time()) + 86400)
             failed = False
-            return answer
+            return "NO_REPLY" if digest else answer
         finally:
+            if prompt_file is not None:
+                prompt_file.close()
             active["accepting"] = False
             try:
-                await display.close(failed=failed)
+                if not digest:
+                    await display.close(failed=failed)
                 if failed:
                     await display.status("unavailable" if native.operations else "failed")
             finally:
@@ -564,16 +639,24 @@ class Runtime:
             await asyncio.to_thread(self.matrix.message_cancel,claimed["identity"])
             return
         if claimed["recovery"] == "deliver":
-            event = await self.deliver(source["room_id"], claimed["identity"], claimed["execution"], claimed["saved_result"], reply_to=source["event_id"])
+            answer, saved = claimed["saved_result"], claimed
         elif claimed["recovery"] == "resume":
             if claimed.get("resume_text") and claimed["execution"].get("checkpoint"):
                 source = {**source, "input": {**source["input"], "content": {
                     **source["input"]["content"], "body": claimed["resume_text"]}}}
-            answer = await self.execute(source, claimed["identity"])
+            try:
+                answer = await self.execute(source, claimed["identity"])
+            except RetiredPhase:
+                answer = "NO_REPLY"
             saved = await asyncio.to_thread(self.matrix.message_save_reply, claimed["identity"], answer)
-            event = await self.deliver(source["room_id"], claimed["identity"], saved["execution"], answer, reply_to=source["event_id"])
+        else:
+            return
+        if answer.strip() == "NO_REPLY":
+            await asyncio.to_thread(self.matrix.message_complete, claimed["identity"])
+            return
+        event = await self.deliver(source["room_id"], claimed["identity"], saved["execution"], answer, reply_to=source["event_id"])
         if event:
-            direct = (source["room_id"] == self.config["member"].get("personalRoomId")
+            direct = (personal_room(self.config, source["room_id"])
                       and "org.agentteams.coordination" not in source["input"]["content"])
             await TurnDisplay(self.client, source, direct=direct).status("completed", event)
 
@@ -603,14 +686,72 @@ class Runtime:
         saved, answer = await asyncio.to_thread(self.recovery.prepare_reply, identity["task_id"], identity["team_id"], answer)
         await self.deliver(room, identity, saved["execution"], answer, task=True, run=source["event_id"])
 
+    @staticmethod
+    def session_key(item):
+        # Only notifications already admitted by classify can use this field.
+        content = item["input"]["content"]
+        for field in ("org.agentteams.coordination", "channel_meta", "teamharness_coordination"):
+            content = content.get(field) if isinstance(content, dict) else None
+        kind = content.get("kind") if isinstance(content, dict) else None
+        return item["room_id"], "digest" if kind == "assistant_digest" else "chat"
+
+    def schedule(self, key, method, *args):
+        if key in self.running:
+            return False
+        # Share the durable store's write lock, but never the SDK callbacks,
+        # pending answers, active run or a mutable client configuration.
+        turn = copy(self)
+        turn.client = copy(self.client)
+        turn.store = copy(self.store)
+        turn.active, turn.pending_requests = None, {}
+        self.running[key] = (turn, asyncio.create_task(getattr(turn, method)(*args)))
+        return True
+
+    def control_target(self, item):
+        content = item["input"]["content"]
+        wire, answer = content.get("com.agentteams.control"), content.get("com.agentteams.answer")
+        for (room, _), (turn, _) in self.running.items():
+            if room != item["room_id"] or not turn.active or turn.active.get("internalDigest"):
+                continue
+            if isinstance(wire, dict) and wire.get("run_id") == turn.active["run"]:
+                return turn
+            if isinstance(answer, dict) and isinstance(answer.get("confirmation_id"), str) and answer["confirmation_id"] in turn.pending_requests:
+                return turn
+        return self.running.get((item["room_id"], "chat"), (self, None))[0]
+
     async def run(self):
         from runtime_observability import event
         from worker_handoff import recovery_scanned
 
-        await asyncio.to_thread(self.matrix.start)
-        running = None
+        from task_recovery import RecoveryUnavailable
+        from urllib.error import HTTPError
+
+        # A lost registration response may already have committed. WorkerMatrix
+        # rereads the active process identity before each conditional write.
         while True:
             try:
+                await asyncio.to_thread(self.matrix.start)
+                break
+            except RecoveryUnavailable as error:
+                cause = error.__cause__
+                if isinstance(cause, HTTPError) and 400 <= cause.code < 500 and cause.code not in (408, 429):
+                    raise
+                event("runtime.registration.pending", error_type=type(error).__name__)
+                await asyncio.sleep(5)
+        while True:
+            try:
+                # Reap before polling. A turn finishing during the poll still owns
+                # its session until the next fresh snapshot.
+                for key, (_, running) in list(self.running.items()):
+                    if not running.done():
+                        continue
+                    del self.running[key]
+                    try:
+                        running.result()
+                    except asyncio.CancelledError:
+                        event("turn.cancelled")
+                    except Exception as error:
+                        event("turn.failed", error_type=type(error).__name__, error=str(error))
                 snapshot, gaps = await asyncio.to_thread(self.inbox.poll)
                 self.last_sync = time.monotonic()
                 inputs = [dict(item, key=key) for key in snapshot["state"]["pending"]
@@ -618,24 +759,18 @@ class Runtime:
                           and not snapshot["state"]["rooms"].get(item["room_id"], {}).get("gaps")]
                 consumed = set()
                 for item in inputs:
-                    if item["intent"] == "message" and await self.control(item):
+                    if item["intent"] == "message" and await self.control_target(item).control(item):
                         consumed.add(item["key"])
                 inputs = [item for item in inputs if item["key"] not in consumed]
-                if running and running.done():
-                    try:
-                        running.result()
-                    except (Exception, asyncio.CancelledError) as error:
-                        event("turn.failed", error_type=type(error).__name__, error=str(error))
-                    running = None
-                if not running:
+                if len(self.running) < 4:
                     previous_model = self.model
                     self.config, self.role, matrix, self.model = load(self.path)
                     self.client.config = matrix
                     if previous_model != self.model:
-                        self.gateway_ready, self.last_gateway_check = False, 0
-                    if not self.gateway_ready and time.monotonic() - self.last_gateway_check >= 30:
+                        self.model_ready, self.last_model_check = False, 0
+                    if not self.model_ready and time.monotonic() - self.last_model_check >= 30:
                         try:
-                            await self.check_gateway()
+                            await self.check_model()
                         except Exception as error:
                             event("model.unavailable", error_type=type(error).__name__)
                     tasks = await asyncio.to_thread(self.recovery.discover)
@@ -646,21 +781,23 @@ class Runtime:
                         cp = execution.get("checkpoint") or {}
                         if execution.get("state") == "needs_verification" or (entry["task"]["status"] == "submitted" and cp.get("delivery") != "pending"):
                             continue
-                        if not self.gateway_ready and cp.get("delivery") != "pending":
+                        if not self.model_ready and cp.get("delivery") != "pending":
                             continue
                         if entry["task"].get("room_id") in self.joined:
-                            running = asyncio.create_task(self.process_task(tasks, entry, inputs))
-                            break
-                    if not running:
+                            self.schedule((entry["task"]["room_id"], "chat"), "process_task", tasks, entry, inputs)
+                            if len(self.running) >= 4:
+                                break
+                    if len(self.running) < 4:
                         for item in inputs:
                             cp = (item.get("execution") or {}).get("checkpoint") or {}
-                            if not self.gateway_ready and cp.get("delivery") != "pending":
+                            if not self.model_ready and cp.get("delivery") != "pending":
                                 continue
                             if (item["intent"] == "message" and cp.get("delivery") != "delivered"
                                     and (item.get("execution") or {}).get("state") not in {"cancelled", "needs_verification"}
                                     and (cp.get("operation") or {}).get("state") not in {"started", "unknown"}):
-                                running = asyncio.create_task(self.process_message(item))
-                                break
+                                self.schedule(self.session_key(item), "process_message", item)
+                                if len(self.running) >= 4:
+                                    break
                 await asyncio.sleep(1)
             except Exception as error:
                 event("runtime.pending", error_type=type(error).__name__)
@@ -671,12 +808,12 @@ def main():
     runtime = Runtime()
     class Health(BaseHTTPRequestHandler):
         def do_GET(self):
-            healthy = self.path == "/healthz" and time.monotonic() - runtime.last_sync < 30 and runtime.gateway_ready
+            healthy = self.path == "/healthz" and time.monotonic() - runtime.last_sync < 30 and runtime.model_ready
             self.send_response(200 if healthy else 503)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
-            self.wfile.write(json.dumps({"ok": healthy, "runtime": "qoder", "active": runtime.active is not None,
-                                        "model_ready": runtime.gateway_ready}).encode())
+            self.wfile.write(json.dumps({"ok": healthy, "runtime": "qoder", "active": bool(runtime.running),
+                                        "model_ready": runtime.model_ready}).encode())
         def log_message(self, *_args):
             pass
     server = ThreadingHTTPServer(("0.0.0.0", 8088), Health)

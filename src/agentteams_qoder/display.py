@@ -3,6 +3,33 @@ import asyncio
 import hashlib
 import json
 import time
+import re
+
+from run_progress import progress_value
+from run_file_activity import FileActivity
+
+from .native import FILE_WRITES
+
+
+_PRIVATE_PATH = re.compile(
+    r"secret|token|cookie|authorization|private[_-]?key|credential|(?:^|/)(?:\.env(?:\.|$)|\.ssh/|id_(?:rsa|ed25519)|\.npmrc|\.netrc)|\.(?:pem|key|p12|pfx)$", re.I)
+_PRIVATE_TEXT = re.compile(
+    r"BEGIN [A-Z0-9 ]*PRIVATE KEY|(?:authorization|password|api[_-]?key|token|secret|credential)[\"']?\s*[:=]|Bearer\s+|https?://qoder\.com/[^\s]*\?", re.I)
+
+
+def tool_preview(name, arguments):
+    # Approval requests and Task receipts have their own private delivery paths.
+    if name not in FILE_WRITES | {"Read"} or not isinstance(arguments, dict):
+        return {}
+    path = arguments.get("file_path")
+    if not isinstance(path, str) or _PRIVATE_PATH.search(path):
+        return {}
+    preview = {"file_path": path}
+    field = {"Write": "content", "Edit": "new_string"}.get(name)
+    if field and isinstance(arguments.get(field), str) and not _PRIVATE_TEXT.search(str(arguments)):
+        preview[field] = arguments[field]
+    return progress_value(preview)
+
 
 
 class TurnDisplay:
@@ -12,6 +39,7 @@ class TurnDisplay:
         self.events, self.calls, self.fragments = {}, {}, {}
         self.lock = asyncio.Lock()
         self.last_fragment = 0
+        self.files = FileActivity()
 
     async def publish(self, key, blocks, body):
         async with self.lock:
@@ -42,13 +70,22 @@ class TurnDisplay:
     async def tool(self, name, identity, arguments=None, *, result=None, failed=False, finished=False):
         if not self.tools or not identity:
             return
-        block = self.calls.setdefault(identity, {"type": "tool_call", "tool_name": name,
-            "tool_call_id": identity, "arguments": arguments or {}, "started_at": int(time.time() * 1000)})
+        if identity not in self.calls:
+            preview = tool_preview(name, arguments)
+            block = {"type": "tool_call", "tool_name": name, "tool_call_id": identity,
+                     "arguments": preview, "started_at": int(time.time() * 1000)}
+            if name in FILE_WRITES and preview:
+                layout = arguments if preview.get("truncated") else None
+                info = await asyncio.to_thread(self.files.snapshot, arguments["file_path"], None, layout)
+                if info:
+                    block["file_activity"] = info
+            self.calls[identity] = block
+        block = self.calls[identity]
         terminal = finished or result is not None or failed
         block["status"] = "failed" if failed else "succeeded" if terminal else "running"
         if terminal:
             block["finished_at"] = int(time.time() * 1000)
-            block["result"] = str(result)[:8192]
+            block["result"] = "Failed" if failed else "Completed"
         await self.publish("tool:" + identity, [dict(block)], name + ": " + block["status"])
 
     async def message(self, message):

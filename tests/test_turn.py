@@ -18,6 +18,7 @@ class TurnTests(unittest.IsolatedAsyncioTestCase):
             runtime = Runtime.__new__(Runtime)
             runtime.home, runtime.plugin = Path(directory), Path(os.environ["AT_SOURCE"]) / "plugins/teamharness"
             runtime.config, runtime.role = record(), "worker"
+            self.enterContext(patch.dict(os.environ, {"QODER_CONFIG_DIR": directory}))
             runtime.model = {"model": "fixture", "url": "https://gateway/v1", "api_key": "synthetic"}
             runtime.matrix, runtime.recovery, runtime.client = Mock(), Mock(), Mock()
             runtime.matrix.message_claim.return_value = {"recovery": "resume", "identity": {"event_key": "control"}, "execution": {"checkpoint": None}}
@@ -37,8 +38,10 @@ class TurnTests(unittest.IsolatedAsyncioTestCase):
                     return self
                 async def __aexit__(self, *_args):
                     return False
+                async def get_context_usage(self):
+                    return {"model": "team-default"}
                 async def get_available_models(self):
-                    return [{"value": "agentteams-gateway/fixture", "isEnabled": True}]
+                    return [{"value": "team-default", "isEnabled": True}]
                 async def get_mcp_status(self):
                     return {"mcpServers": [{"name": "agentteams", "tools": [{"name": "task"}]}]}
                 async def interrupt(self):

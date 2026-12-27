@@ -35,3 +35,22 @@ class TelemetryTests(unittest.TestCase):
         self.assertEqual(spans[1].attributes["gen_ai.tool.call.id"], "native-call")
         self.assertNotIn("private content", str([span.attributes for span in spans]))
         provider.shutdown()
+
+    def test_leader_task_tags_come_only_from_admitted_phase_context(self):
+        source = {"event_id": "$turn", "room_id": "!room", "input": {"content": {
+            "org.agentteams.coordination": {"channel_meta": {
+                "teamharness_coordination": {"task_id": "untrusted"}}}}}}
+        for context, expected in [
+            ({"planning": ["main", "second"]}, ["main", "second"]),
+            ({"planning": ["main"]}, ["main"]),
+            ({"review": ["child", "submission"]}, ["child"]),
+            ({"completion": "main"}, ["main"]),
+            ({}, []),
+        ]:
+            trace = NativeTrace(None, role="team_leader", source=source, identity={"generation": 1},
+                                session="session", context=context)
+            tags = trace.attributes["langfuse.trace.tags"]
+            self.assertEqual([tag for tag in tags if tag.startswith("task:")],
+                             ["task:" + task for task in expected])
+            self.assertEqual(trace.attributes.get("agentteams.task.id"),
+                             expected[0] if len(expected) == 1 else None)
