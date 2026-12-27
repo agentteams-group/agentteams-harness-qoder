@@ -19,6 +19,8 @@ WIRE = 'chat'
 def configuration():
     home = Path(os.getenv("AGENTTEAMS_WORKER_HOME") or os.environ["HOME"])
     record = Path(os.getenv("TEAMHARNESS_RUNTIME_CONFIG") or home / "runtime/runtime.yaml")
+    if os.getenv("AGENTTEAMS_QODER_SUBSCRIPTION") == "1":
+        return "qoder-subscription", "", "auto", "account"
     if RUNTIME == "qoder" and os.getenv("QODER_MODEL_ROUTE") == "account":
         raise NotImplementedError("account authentication requires a native account probe")
     if RUNTIME != "openclaw" and record.is_file():
@@ -62,7 +64,28 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def account_check():
+    """Probe the private CLI session without triggering a billable turn."""
+    try:
+        probe = subprocess.run(["/opt/at/qodercli", "status", "-o", "json"],
+                               stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
+        if json.loads(probe.stdout).get("logged_in") is not True:
+            return {"status": "failed", "reason": "authentication"}
+        # The bridge checks the selected model via the SDK during startup.
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+        with opener.open("http://127.0.0.1:8088/healthz", timeout=3) as response:
+            if json.load(response).get("model_ready") is True:
+                return {"status": "ok", "reason": "ok"}
+    except subprocess.TimeoutExpired:
+        return {"status": "failed", "reason": "timeout"}
+    except (OSError, ValueError, AttributeError):
+        return {"status": "failed", "reason": "upstream_unavailable"}
+    return {"status": "failed", "reason": "model_or_endpoint"}
+
+
 def check(config):
+    if config[-1] == "account":
+        return account_check()
     base, key, model, wire = config
     address = urllib.parse.urlsplit(base)
     if address.scheme not in {"http", "https"} or not address.netloc or address.username or address.query or address.fragment or not key or not model:
@@ -103,6 +126,13 @@ def check(config):
 
 
 def readiness():
+    if os.getenv("AGENTTEAMS_QODER_SUBSCRIPTION") == "1":
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+        with opener.open("http://127.0.0.1:8088/healthz", timeout=2) as response:
+            status = json.load(response)
+        ready = status.get("ok") is True and status.get("runtime") == "qoder"
+        return {"version": 1, "status": "ready" if ready else "starting",
+                "matrix_verified": ready, "evidence": "matrix_sync"}
     status=json.loads((Path(os.getenv("AGENTTEAMS_LOG_DIR","/var/log/agentteams/manager"))/"status.json").read_text())
     ready=status.get("boot_id")==os.getenv("AGENTTEAMS_BOOT_ID") and status.get("state")=="ready"
     return {"version":1,"status":"ready" if ready else "starting","evidence":status.get("evidence","native_status")}
