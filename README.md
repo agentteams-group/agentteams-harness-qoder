@@ -2,7 +2,7 @@
 
 Run the official Qoder Agent SDK as an independent AgentTeams runtime. Core owns Worker identity, public `task/v1` semantics, execution ownership, artifacts and delivery. This adapter owns the Qoder process, native tools/hooks, session mirror, Matrix transport and launch image.
 
-**Status: experimental implementation, targeting Leader and Worker. Not admission-certified. Manager, Matrix E2EE, image/file message ingress, AgentSpec packages, nested agents and asynchronous background tools are not supported by this candidate.** Task files use the public Task tools. See [measured evidence and remaining gates](docs/acceptance.md).
+Use this Harness for Docker Workers and team Leaders in unencrypted Matrix rooms. Task files use the public Task tools. Manager, direct image and file message ingress, AgentSpec packages, nested agents and asynchronous background tools are unavailable. See [validation by version](docs/acceptance.md).
 
 ## Runtime integration
 
@@ -72,6 +72,10 @@ AT_SOURCE=/path/to/the/Core/candidate \
   .venv/bin/python tests/live_interaction_smoke.py --local-login
 
 ```
+
+## Workspace prompts
+
+When a Worker moves from another Harness with a migrated prompt, use a compatible versioned image. At the start of each turn the adapter fetches the committed prompt from the Controller. A failed read stops the turn. The adapter ignores old local identity and prompt files in this mode.
 
 ## Deployment boundary
 
