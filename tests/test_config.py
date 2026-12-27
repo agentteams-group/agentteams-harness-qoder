@@ -20,6 +20,17 @@ def record():
 
 
 class ConfigTests(unittest.TestCase):
+    def test_leader_private_room_uses_direct_policy(self):
+        config = record()
+        config["team"] = {"leaderDmRoomId": "!leader"}
+        event = {"sender": "@human:test", "content": {"msgtype": "m.text", "body": "hello"}}
+        self.assertFalse(allowed(config, "!leader", event))
+        config["member"]["role"] = "team_leader"
+        self.assertTrue(allowed(config, "!leader", event))
+        self.assertFalse(allowed(config, "!leader", dict(event, sender="@leader:test")))
+        config["desired"]["channelPolicy"] = {"dmDenyExtra": ["@human:test"]}
+        self.assertFalse(allowed(config, "!leader", event, control=True))
+
     def test_subscription_never_uses_projected_gateway_credentials(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
                 "AGENTTEAMS_WORKER_NAME": "worker", "AGENTTEAMS_WORKER_GATEWAY_KEY": "fixture-gateway",

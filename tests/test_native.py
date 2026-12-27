@@ -303,11 +303,13 @@ class LeaderIntakeTests(unittest.TestCase):
 
     @patch("task_coordination.notification")
     def test_digest_is_not_a_task_phase(self, notify):
-        notify.return_value = {"text": "digest", "meta": {"teamharness_coordination":
-            {"kind": "assistant_digest"}}}
+        self.runtime.recovery = Mock()
+        event = {"kind": "assistant_digest", "delivery_id": "owner"}
+        notify.return_value = {"text": "digest", "meta": {"teamharness_coordination": event,
+            "assistant_team": "team", "assistant_request_id": "after-" + "a" * 32}}
         with patch.object(common(PLUGIN, "task_native"), "invoke", return_value={}) as invoke:
             context, _ = self.runtime.prepare(self.source)
-        invoke.assert_called_once_with({"operation": "prepare_event", "event": {"kind": "assistant_digest"}})
+        invoke.assert_called_once_with({"operation": "prepare_event", "event": event})
         self.assertTrue(context["internalDigest"])
         self.assertFalse(context["sources"])
 

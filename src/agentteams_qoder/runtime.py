@@ -17,9 +17,10 @@ from .config import authentication, external_mcp, instructions, load
 from .core import common
 from .native import ASK_TOOL, FILE_WRITES, NativeTurn, TASK_TOOL
 from .display import TurnDisplay
+from .digest import Digest, PROMPT as DIGEST_PROMPT
 from .questions import form_answer, form_questions, validate_answers
 from .sessions import SessionStore
-from .transport import MatrixClient, allowed
+from .transport import MatrixClient, allowed, personal_room
 from .telemetry import NativeTrace, configure
 
 
@@ -103,7 +104,7 @@ class Runtime:
     async def permission(self, name, arguments, context):
         from qoder_agent_sdk import PermissionResultAllow, PermissionResultDeny
 
-        if not self.active or not context.tool_use_id:
+        if not self.active or self.active.get("internalDigest") or not context.tool_use_id:
             return PermissionResultDeny(message="No active native tool identity")
         native = self.active["native"]
         prepared = native.context.get("context") or {}
@@ -223,6 +224,8 @@ class Runtime:
                 "isError": status != "answered"}
 
     async def elicitation(self, request):
+        if self.active and self.active.get("internalDigest"):
+            return {"action": "cancel"}
         if request.get("mode", "form") != "form":
             return {"action": "cancel"}  # URL authorization is not a form answer.
         schema = request.get("requestedSchema") or {}
@@ -385,7 +388,9 @@ class Runtime:
                 raise ValueError("Task preparation is not available")
             context.update(prepared)
             if event["kind"] == "assistant_digest":
-                context["internalDigest"] = True
+                if self.role != "leader":
+                    raise ValueError("Only a Leader can handle team reminders")
+                context["internalDigest"] = Digest(self.recovery.request, packet["meta"], source["room_id"])
             if prepared.get("planning"):
                 text += "\nPlan these admitted tasks with an overview: " + json.dumps(prepared["planning"])
             text += "\n\n" + prepared.get("fact", "") + "\n" + json.dumps(common(self.plugin,"task_context").model_context(prepared.get("context") or {}), ensure_ascii=False)
@@ -409,18 +414,23 @@ class Runtime:
         from worker_sessions import WorkerSessions
 
         context, text = await asyncio.to_thread(self.prepare, source, recovered=recovered)
+        digest = context.pop("internalDigest", None)
         kind = "task" if recovered else "message"
         native = NativeTurn(self.plugin, context, recovery=self.recovery, matrix=self.matrix, kind=kind, identity=identity, ask=self.ask)
         await asyncio.to_thread(native.admit)
+        if digest:
+            text = await asyncio.to_thread(digest.prepare)
+            if text is None:
+                return "NO_REPLY"
         work = {"kind": "task", "team_id": identity["team_id"], "task_id": identity["task_id"]} if recovered else {"kind": "message", "event_key": identity["event_key"]}
         sessions = WorkerSessions("qoder", recovery=self.recovery)
         view = await asyncio.to_thread(sessions.load, work)
         config_generation = view["config_generation"]
         cache = view.get("cache") or {}
         resume = cache.get("native_ref")
-        if not sessions.usable(view, resume, self.store.digest(resume)):
+        if digest or not sessions.usable(view, resume, self.store.digest(resume)):
             resume = None
-        if not resume and not recovered and source["event_id"].startswith("$"):
+        if not digest and not resume and not recovered and source["event_id"].startswith("$"):
             from worker_matrix_raw import raw_room_history, room_history_context
             history = await asyncio.to_thread(raw_room_history, self.client, self.matrix,
                 self.config["member"]["matrixUserId"], source["room_id"], source["event_id"],
@@ -434,14 +444,14 @@ class Runtime:
         trace_token = attach(trace.parent) if trace.parent else None
         peers = {member.get("matrixUserId") for member in self.config.get("team", {}).get("members", [])}
         requester = source["input"]["sender"]
-        human = requester if source["room_id"] == self.config["member"].get("personalRoomId") and requester not in peers else None
+        human = requester if personal_room(self.config, source["room_id"]) and requester not in peers else None
         scoped = any(context.get(key) for key in ("planning", "execution", "review", "completion"))
-        direct = kind == "message" and human is not None and not scoped
+        direct = not digest and kind == "message" and human is not None and not scoped
         policy = self.config.get("desired", {}).get("channels", {}).get("matrix", {})
         display = TurnDisplay(self.client, source, direct=direct, thinking=not scoped and policy.get("show_thinking", True),
                               tools=not policy.get("filter_tool_messages", False))
-        native.display = display
-        active = {"run": source["event_id"], "room": source["room_id"], "sender": requester,
+        native.display = None if digest else display
+        active = {"internalDigest": bool(digest), "run": source["event_id"], "room": source["room_id"], "sender": requester,
                   "human": human, "cancelled": False, "kind": kind, "identity": identity,
                   "session": session_id, "direct": direct, "display": display, "native": native,
                   "lock": asyncio.Lock(), "inputs": {}, "accepting": True}
@@ -479,12 +489,12 @@ class Runtime:
             trace.model_start(_context)
             return {}
 
-        tools = [] if any(context.get(key) for key in ("planning", "review", "completion")) else ["Read", "Write", "Edit"]
+        tools = [] if digest or any(context.get(key) for key in ("planning", "review", "completion")) else ["Read", "Write", "Edit"]
         answer = None
         failed = True
         prompt_file = None
         try:
-            prompt = instructions(self.config, self.role, self.plugin, self.home) + "\nYour public Task tool is " + TASK_TOOL
+            prompt = DIGEST_PROMPT if digest else instructions(self.config, self.role, self.plugin, self.home) + "\nYour public Task tool is " + TASK_TOOL
             # Linux limits a single exec argument to 32 pages, including the NUL.
             if len(prompt.encode("utf-8")) >= 128 * 1024:
                 prompt_file = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8")
@@ -493,8 +503,8 @@ class Runtime:
                 prompt = {"type": "file", "path": prompt_file.name}
             options = QoderAgentOptions(cwd=(context.get("context") or {}).get("outputDirectory") or str(self.home / "workspace"),
                 system_prompt=prompt,
-                tools=tools, mcp_servers={"agentteams": native.server(), **(external_mcp(self.config, self.model["api_key"]) if tools else {})},
-                allowed_tools=[TASK_TOOL, ASK_TOOL], disallowed_tools=["Task", "Agent", "TaskOutput", "TaskStop"],
+                tools=tools, mcp_servers={} if digest else {"agentteams": native.server(), **(external_mcp(self.config, self.model["api_key"]) if tools else {})},
+                allowed_tools=[] if digest else [TASK_TOOL, ASK_TOOL], disallowed_tools=["Task", "Agent", "TaskOutput", "TaskStop"],
                 strict_mcp_config=True, setting_sources=[], permission_mode="default", auth=authentication(),
                 can_use_tool=self.permission, on_elicitation=self.elicitation, include_partial_messages=True,
                 hooks={name: [HookMatcher(hooks=[native.hook])] for name in
@@ -510,15 +520,16 @@ class Runtime:
                 self.model_ready = True
                 active["client"] = client
                 self.active = active
-                status = await client.get_mcp_status()
+                status = {} if digest else await client.get_mcp_status()
                 registered = [tool for server in status.get("mcpServers", []) if server.get("name") == "agentteams"
                               for tool in server.get("tools", [])]
-                if not any(tool.get("name") in {"task", TASK_TOOL} for tool in registered):
+                if not digest and not any(tool.get("name") in {"task", TASK_TOOL} for tool in registered):
                     raise ValueError("Qoder did not discover the registered public Task tool")
                 await display.status("running")
                 await client.query(text, message_uuid=prompt_id)
                 async for message in client.receive_messages():
-                    await display.message(message)
+                    if not digest:
+                        await display.message(message)
                     if isinstance(message, UserMessage) and message.uuid in active["inputs"]:
                         active["inputs"][message.uuid]["consumed"] = True
                     if isinstance(message, AssistantMessage):
@@ -566,17 +577,21 @@ class Runtime:
                 await self.retire_control(entry["source"], operation=entry["operation"], identity=entry["identity"], result="Supplement committed and consumed in the native session")
             # Retain native cache only for the snapshot actually represented at
             # input admission. Changed Task checkpoints cause a fresh session.
-            if view["config_generation"] == config_generation:
+            if digest:
+                await asyncio.to_thread(native.admit)
+                await asyncio.to_thread(digest.finish, answer)
+            elif view["config_generation"] == config_generation:
                 await asyncio.to_thread(sessions.remember, work, view, identity, session_id,
                                         self.store.digest(session_id), int(time.time()) + 86400)
             failed = False
-            return "NO_REPLY" if context.get("internalDigest") else answer
+            return "NO_REPLY" if digest else answer
         finally:
             if prompt_file is not None:
                 prompt_file.close()
             active["accepting"] = False
             try:
-                await display.close(failed=failed)
+                if not digest:
+                    await display.close(failed=failed)
                 if failed:
                     await display.status("unavailable" if native.operations else "failed")
             finally:
@@ -641,7 +656,7 @@ class Runtime:
             return
         event = await self.deliver(source["room_id"], claimed["identity"], saved["execution"], answer, reply_to=source["event_id"])
         if event:
-            direct = (source["room_id"] == self.config["member"].get("personalRoomId")
+            direct = (personal_room(self.config, source["room_id"])
                       and "org.agentteams.coordination" not in source["input"]["content"])
             await TurnDisplay(self.client, source, direct=direct).status("completed", event)
 
@@ -696,7 +711,7 @@ class Runtime:
         content = item["input"]["content"]
         wire, answer = content.get("com.agentteams.control"), content.get("com.agentteams.answer")
         for (room, _), (turn, _) in self.running.items():
-            if room != item["room_id"] or not turn.active:
+            if room != item["room_id"] or not turn.active or turn.active.get("internalDigest"):
                 continue
             if isinstance(wire, dict) and wire.get("run_id") == turn.active["run"]:
                 return turn
