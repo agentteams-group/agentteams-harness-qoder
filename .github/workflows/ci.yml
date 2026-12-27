@@ -12,7 +12,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: agentscope-ai/AgentTeams
-          ref: 563545afa248858eec1185d2da8c7ed74c9517ee
+          ref: decb6eb8abbfb53bdc29a112c73f35aac2149fd7
           path: core
       - uses: actions/setup-python@v5
         with:

@@ -107,4 +107,4 @@ Task phases consume Core's minimal `model_context` projection and assigned Skill
 
 `tests/live_phase_completion_smoke.py` is opt-in and uses a real logged-in account with synthetic Core effects. It verifies native persistence and no model continuation, not end-to-end Task admission certification.
 
-The matched Core contract is pinned to `563545afa248858eec1185d2da8c7ed74c9517ee`; build the Controller/CLI and shared assets from that same revision. Local mixed normal and rework Tasks are separate from full admission certification.
+The matched Core contract is pinned to `decb6eb8abbfb53bdc29a112c73f35aac2149fd7`; build the Controller/CLI and shared assets from that same revision. Local mixed normal and rework Tasks are separate from full admission certification.
