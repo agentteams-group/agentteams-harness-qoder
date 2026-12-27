@@ -385,7 +385,11 @@ class Runtime:
                 "event_id": source["event_id"], "room_id": source["room_id"],
                 "sender_id": source["input"]["sender"]}})
             if os.getenv("AGENTTEAMS_CONTROLLER_URL"):
-                context.update(native.invoke({"operation": "room_context", "room": source["room_id"]}))
+                room_context = native.invoke({"operation": "room_context", "room": source["room_id"]})
+                context.update(room_context)
+                if room_context.get("context"):
+                    visible = common(self.plugin, "task_context").model_context(room_context["context"])
+                    text += "\n" + room_context.get("fact", "") + "\n" + json.dumps(visible, ensure_ascii=False)
             text += "\nThe current input is bound automatically. Omit inputId when creating its task."
         return context, text
 
@@ -549,7 +553,7 @@ class Runtime:
                 raise ValueError("Qoder ended with an unverified native tool operation")
             if native.complete and not self.store.has_task_receipt(session_id, native.terminal_call_id, native.completion["receiptId"]):
                 raise ValueError("Qoder did not persist its native terminal Task receipt")
-            if any(context.get(key) for key in ("execution", "planning", "review", "completion")) and not native.complete:
+            if native.needs_task_receipt() and not native.complete:
                 raise ValueError("Qoder ended without a confirmed public Task receipt")
             for entry in active["inputs"].values():
                 if not entry["committed"] or not entry["consumed"]:

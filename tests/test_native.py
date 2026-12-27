@@ -199,6 +199,20 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["decision"], "block")
 
 
+    async def test_review_can_wait_only_for_exact_pending_human_candidate(self):
+        task = {"id": "exec-1", "submissionId": "v1", "status": "submitted", "humanApproval": "pending"}
+        self.turn.context.update(review=["exec-1", "v1"], context=task)
+        self.assertFalse(self.turn.needs_task_receipt())
+        self.assertEqual(await self.turn.stop({}, None, None), {})
+        task["submissionId"] = "v2"
+        self.assertTrue(self.turn.needs_task_receipt())
+        task.update(submissionId="v1", humanApproval="approved")
+        self.assertTrue(self.turn.needs_task_receipt())
+        task.update(humanApproval="pending")
+        self.turn.context["execution"] = "exec-1"
+        self.assertTrue(self.turn.needs_task_receipt())
+
+
 class StoreTests(unittest.IsolatedAsyncioTestCase):
     async def test_exact_rows_survive_reopen_and_replay(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -249,6 +263,18 @@ class LeaderIntakeTests(unittest.TestCase):
         self.assertEqual((ref["eventId"], ref["userId"], ref["roomId"]),
                          ("$verified", "@owner:test", "!private:test"))
         self.assertIn("Omit inputId", text)
+
+    @patch.dict(os.environ, {"AGENTTEAMS_CONTROLLER_URL": "http://controller.test"})
+    def test_leader_followup_includes_controller_room_snapshot(self):
+        task = {"id": "task-authoritative", "roomId": "!private:test"}
+        with patch.object(common(PLUGIN, "task_native"), "invoke", side_effect=[
+                [{"eventId": "$verified"}], {"context": {"task": task, "checkpoint": "internal-checkpoint"},
+                                           "fact": "Verified room"}]) as call:
+            context, text = self.runtime.prepare(self.source)
+        self.assertEqual(call.call_args.args[0], {"operation": "room_context", "room": "!private:test"})
+        self.assertEqual(context["context"]["task"], task)
+        self.assertIn("task-authoritative", text)
+        self.assertNotIn("internal-checkpoint", text)
 
     @patch("task_coordination.notification")
     def test_verified_handoff(self, notify):

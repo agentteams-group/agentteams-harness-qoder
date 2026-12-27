@@ -224,13 +224,25 @@ class NativeTurn:
                 return {"continue_": False, "stopReason": "Task phase completed"}
             return {}
 
+    def needs_task_receipt(self):
+        # Core opens a new review after the Human decides. The first turn
+        # only presents this precise candidate and must be allowed to end.
+        if any(self.context.get(key) for key in ("execution", "planning", "completion")):
+            return True
+        review = self.context.get("review")
+        if not review:
+            return False
+        task = self.context.get("context") or {}
+        return not (task.get("humanApproval") == "pending" and task.get("status") == "submitted"
+                    and task.get("id") and task.get("submissionId")
+                    and list(review) == [task["id"], task["submissionId"]])
+
     async def stop(self, _event, _call_id, _options):
         if self.cancelled:
             return {}
         if self.operations:
             return {"continue_": False, "stopReason": "An outstanding tool operation requires verification"}
-        scoped = any(self.context.get(key) for key in ("execution", "planning", "review", "completion"))
-        if scoped and not self.complete:
+        if self.needs_task_receipt() and not self.complete:
             await asyncio.to_thread(self.admit)
             return {"decision": "block", "reason": "Finish the admitted phase with your registered public Task tool."}
         return {}
