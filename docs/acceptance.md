@@ -95,3 +95,17 @@ Do not install packages, kill processes or delete package locks during
 tasks. Automatic tool approval does not answer a creative choice or
 authorize a new paid generation. Run these checks separately from the
 live result, which still requires task and attachment verification.
+
+With `--prepare` after the role, the check emits an assignment hint only
+when all prerequisites pass. Include that hint in the actual assignment.
+The PPT probe writes and reopens an editable chart in memory. Run the
+probe as the execution user after waking any sleeping fixture Workers.
+
+### Device link lifecycle
+
+Run `python3 tests/live_device_cancel.py IMAGE --expiry` against the
+subscription image with network access. The CLI requests real links in a
+disposable container. Do not follow them. The probe checks replacement,
+stale cancellation, current cancellation and expiry (about five minutes).
+Omit `--expiry` for the shorter cancellation check. It never mounts an
+existing login. Signed-in recovery and revocation require separate tests.

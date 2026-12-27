@@ -19,7 +19,26 @@ def probe(command):
         return False
 
 
-def check(role):
+PPTX_CHECK = """
+from io import BytesIO
+from pptx import Presentation
+from pptx.chart.data import ChartData
+from pptx.enum.chart import XL_CHART_TYPE
+
+deck = Presentation()
+slide = deck.slides.add_slide(deck.slide_layouts[6])
+data = ChartData()
+data.categories = ["before", "after"]
+data.add_series("Hours", [12, 7])
+slide.shapes.add_chart(XL_CHART_TYPE.COLUMN_CLUSTERED, 0, 0, 5000000, 3500000, data)
+buf = BytesIO()
+deck.save(buf)
+buf.seek(0)
+assert tuple(Presentation(buf).slides[0].shapes[0].chart.series[0].values) == (12, 7)
+"""
+
+
+def check(role, *, prepare=False):
     name = os.environ["AGENTTEAMS_WORKER_NAME"]
     paths = [Path(os.environ["TEAMHARNESS_RUNTIME_CONFIG"])] if os.getenv("TEAMHARNESS_RUNTIME_CONFIG") else [
         Path("/home/agentteams/runtime/runtime.yaml"),
@@ -44,16 +63,24 @@ def check(role):
         candidates = list(dict.fromkeys(filter(None, (shutil.which("python3"),
             "/opt/agent-data/tools/pptx-venv/bin/python", "/opt/venv/bin/python"))))
         python = next((p for p in candidates if probe([p, "-I", "-B", "-c",
-            "from pptx import Presentation; from io import BytesIO; Presentation().save(BytesIO())"])), None)
+            PPTX_CHECK])), None)
         result["pptx_python"] = python
         if not python:
             problems.append("no working python-pptx environment for the QA deck")
+        elif prepare:
+            result["assignment"] = f"Use {python} to create and verify the editable PowerPoint file."
         elif python != candidates[0]:
             problems.append("default python3 lacks python-pptx; specify pptx_python in the assignment")
     if role == "film":
         for tool in ("ffmpeg", "ffprobe"):
             if not probe([tool, "-version"]):
                 problems.append("missing or unusable " + tool)
+        if prepare:
+            result["assignment"] = "Use ffprobe to inspect the streams and ffmpeg to decode all video frames."
+    if prepare and role in {"ppt", "film"}:
+        result["assignment"] = result.get("assignment", "") + (
+            " Do not install packages, change system files or stop other processes. "
+            "If a required tool is unavailable, report the missing dependency.")
     if role == "test" and not probe(["python3", "-I", "-B", "-c", "import unittest"]):
         problems.append("Python unittest unavailable")
     return result
@@ -62,6 +89,10 @@ def check(role):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("role", choices=("member", "ppt", "film", "test"))
-    report = check(parser.parse_args().role)
+    parser.add_argument("--prepare", action="store_true", help="Include the verified tool selection in the assignment")
+    args = parser.parse_args()
+    report = check(args.role, prepare=args.prepare)
+    if report["problems"]:
+        report.pop("assignment", None)
     print(json.dumps(report))
     raise SystemExit(int(bool(report["problems"])))
