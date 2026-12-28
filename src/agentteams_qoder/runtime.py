@@ -10,7 +10,7 @@ import re
 import tempfile
 import threading
 import time
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 import uuid
 
 from .config import authentication, external_mcp, instructions, load
@@ -33,6 +33,23 @@ async def model_enabled(client):
 
 class RetiredPhase(Exception):
     """Core confirmed this notification no longer owns an active phase."""
+
+
+def reporting_context(room, sender):
+    """Resolve the current Matrix sender independently of body text and session history."""
+    if not room.startswith("!") or not sender.startswith("@"):
+        return ""
+    from task_coordination import controller_json
+    try:
+        data = controller_json("chat/timezone?" + urlencode({"room": room, "sender": sender}))
+        zone = data.get("effectiveTimezone") if isinstance(data, dict) else None
+        if isinstance(zone, str) and re.fullmatch(r"[A-Za-z0-9_+./-]{1,128}", zone):
+            return (f"Current sender's verified reporting timezone for this turn: {zone}. "
+                    "Use this fresh lookup unless explicitly asked for another zone. "
+                    "Include the zone when reporting a time.")
+    except (KeyError, OSError, ValueError):
+        pass
+    return "Sender timezone lookup failed. Label times UTC unless an explicit zone was requested."
 
 
 class Runtime:
@@ -497,6 +514,12 @@ class Runtime:
         prompt_file = None
         try:
             prompt = DIGEST_PROMPT if digest else await asyncio.to_thread(instructions, self.config, self.role, self.plugin, self.home) + "\nYour public Task tool is " + TASK_TOOL
+            if (not digest and not recovered and requester not in peers
+                    and requester != self.config["member"]["matrixUserId"]
+                    and "org.agentteams.coordination" not in source["input"]["content"]):
+                hint = await asyncio.to_thread(reporting_context, source["room_id"], requester)
+                if hint:
+                    prompt += "\n" + hint
             # Linux limits a single exec argument to 32 pages, including the NUL.
             if len(prompt.encode("utf-8")) >= 128 * 1024:
                 prompt_file = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8")

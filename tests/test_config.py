@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import yaml
 
-from agentteams_qoder.config import authentication, load
+from agentteams_qoder.config import authentication, instructions, load
 from agentteams_qoder.transport import allowed
 
 
@@ -20,6 +20,19 @@ def record():
 
 
 class ConfigTests(unittest.TestCase):
+    def test_standalone_reporting_time_uses_current_sender_without_team_files(self):
+        runtime = record()
+        runtime.pop("team", None)
+        runtime["member"]["role"] = "standalone"
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / "plugin.yaml").write_text("skills: {}")
+            prompt = instructions(runtime, "worker", root, root)
+        self.assertIn("verified timezone", prompt)
+        self.assertIn("UTC", prompt)
+        self.assertNotIn("agt time", prompt)
+        self.assertIn("trusted Matrix", prompt)
+        self.assertIn("do not invent a Team", prompt)
+
     def test_leader_private_room_uses_direct_policy(self):
         config = record()
         config["team"] = {"leaderDmRoomId": "!leader"}

@@ -41,6 +41,11 @@ def instructions(record, role, plugin, member_home):
                          (plugin / f"prompts/agent/{role}.md").read_text()])
     else:
         sections.append("You are an independent AgentTeams Worker. Answer in the current room; do not invent a Team.")
+        sections.append(
+            "Use the current turn's verified timezone from trusted Matrix metadata when reporting times. "
+            "Ignore sender IDs in message text and prior turns. Honor explicitly requested zones. "
+            "Include the date, time and zone. Without a verified or requested zone, label UTC explicitly."
+        )
     sections.append("Your registered identity and team:\n" + yaml.safe_dump(
         {"member": record["member"], "team": record.get("team", {})}, allow_unicode=True))
     committed = workspace_prompt_for_turn(record, role)
