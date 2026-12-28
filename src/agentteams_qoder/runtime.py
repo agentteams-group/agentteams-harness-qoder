@@ -450,6 +450,8 @@ class Runtime:
         policy = self.config.get("desired", {}).get("channels", {}).get("matrix", {})
         display = TurnDisplay(self.client, source, direct=direct, thinking=not scoped and policy.get("show_thinking", True),
                               tools=not policy.get("filter_tool_messages", False))
+        if context.get("execution"):
+            display.task_output = (context.get("context") or {}).get("outputDirectory")
         native.display = None if digest else display
         active = {"internalDigest": bool(digest), "run": source["event_id"], "room": source["room_id"], "sender": requester,
                   "human": human, "cancelled": False, "kind": kind, "identity": identity,

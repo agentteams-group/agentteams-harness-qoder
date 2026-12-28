@@ -14,7 +14,7 @@ Use this Harness for Docker Workers and team Leaders in unencrypted Matrix rooms
 - Reuse Core's durable Matrix input ledger and per-device cursor. Mirror SDK-committed transcript rows transactionally to a private SQLite file and object storage before recording native input commitment. Reuse a session only when the public descriptor matches its actual digest and current authority; otherwise reconstruct from shared context.
 - Discover recoverable Tasks at startup without a new Matrix message. Saved replies use the public delivery-only path and deterministic transaction identity. The candidate includes the integration paths; real restart/switch acceptance remains open.
 - Export actual SDK assistant-response and native tool-hook spans over OTLP HTTP when enabled. Keep prompt and tool bodies out of exported spans. Token counts come only from SDK usage; missing counts are not manufactured. Collector verification remains open.
-- Publish native thinking and tool progress as shared `org.agentteams.run` blocks. Tool completion edits preserve the original call ID, parameters and start time. Progress is marked `org.agentteams.progress_only` so it cannot reopen another Agent's work.
+- Publish native thinking and tool progress as shared `org.agentteams.run` blocks. Tool completion edits preserve the original call ID, target and start time. The initial preview retains the edit parameters. Task file targets keep their subdirectory under the prepared output directory even outside Git. Shell receipts require an admitted native command and a confirmed output change. Subscription mode still disables Shell. Progress is marked `org.agentteams.progress_only` so it cannot reopen another Agent's work.
 
 ## Qoder account subscription on Docker
 

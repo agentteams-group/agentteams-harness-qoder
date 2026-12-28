@@ -7,6 +7,63 @@ from agentteams_qoder.display import TurnDisplay
 
 
 class DisplayTests(unittest.IsolatedAsyncioTestCase):
+    async def test_shell_receipt(self):
+        from pathlib import Path
+        import tempfile
+        client = Mock()
+        client.send_content.return_value = "$start"
+        display = TurnDisplay(client, {"room_id": "!room", "event_id": "$source"})
+        with tempfile.TemporaryDirectory() as root:
+            display.task_output = root
+            await display.tool("Bash", "one", {"command": "touch other"})
+            Path(root, "actual").touch()
+            await display.tool("Bash", "one", finished=True)
+        block = client.send_content.call_args.args[1]["m.new_content"]["org.agentteams.run"]["blocks"][0]
+        self.assertEqual(block["file_activity"]["path"], "actual")
+
+    async def test_file_activity_is_stable_across_receipts(self):
+        client = Mock()
+        client.send_content.return_value = "$start"
+        display = TurnDisplay(client, {"room_id": "!room", "event_id": "$source"})
+        await display.tool("Edit", "one", {"file_path": "src/a", "new_string": "private"})
+        await display.tool("Edit", "one", finished=True)
+        block = client.send_content.call_args.args[1]["m.new_content"]["org.agentteams.run"]["blocks"][0]
+        self.assertEqual(block["file_activity"], {"path": "src/a"})
+        self.assertNotIn("new_string", block["arguments"])
+
+
+    async def test_native_task_output_preserves_subdirectory_without_git(self):
+        import tempfile
+        from pathlib import Path
+        client = Mock()
+        client.send_content.return_value = "$start"
+        display = TurnDisplay(client, {"room_id": "!room", "event_id": "$source"})
+        with tempfile.TemporaryDirectory() as root:
+            display.task_output = root
+            await display.tool("Write", "one", {"file_path": str(Path(root, "docs", "actual.md")), "content": "preview"})
+            await display.tool("Write", "one", finished=True)
+        initial = client.send_content.call_args_list[0].args[1]["org.agentteams.run"]["blocks"][0]
+        terminal = client.send_content.call_args.args[1]["m.new_content"]["org.agentteams.run"]["blocks"][0]
+        self.assertEqual(initial["file_activity"]["path"], "docs/actual.md")
+        self.assertEqual(initial["file_activity"], terminal["file_activity"])
+        self.assertEqual(initial["arguments"]["content"], "preview")
+        self.assertNotIn("content", terminal["arguments"])
+
+    async def test_failed_command_and_private_output_are_not_announced(self):
+        import tempfile
+        from pathlib import Path
+        client = Mock()
+        client.send_content.return_value = "$start"
+        display = TurnDisplay(client, {"room_id": "!room", "event_id": "$source"})
+        with tempfile.TemporaryDirectory() as root:
+            display.task_output = root
+            for name, failed in [("failed.md", True), (".env", False), ("credentials.json", False)]:
+                await display.tool("Bash", name, {"command": "example"})
+                Path(root, name).touch()
+                await display.tool("Bash", name, finished=True, failed=failed)
+                block = client.send_content.call_args.args[1]["m.new_content"]["org.agentteams.run"]["blocks"][0]
+                self.assertNotIn("file_activity", block)
+
     async def test_partial_thinking_closes_its_existing_card_when_final_text_arrives(self):
         client = Mock()
         client.send_content.return_value = "$thinking"

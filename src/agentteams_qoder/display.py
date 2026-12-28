@@ -6,7 +6,7 @@ import time
 import re
 
 from run_progress import progress_value
-from run_file_activity import FileActivity
+from run_file_activity import FileActivity, attach
 
 from .native import FILE_WRITES
 
@@ -40,6 +40,7 @@ class TurnDisplay:
         self.lock = asyncio.Lock()
         self.last_fragment = 0
         self.files = FileActivity()
+        self.task_output = None
 
     async def publish(self, key, blocks, body):
         async with self.lock:
@@ -76,14 +77,23 @@ class TurnDisplay:
                      "arguments": preview, "started_at": int(time.time() * 1000)}
             if name in FILE_WRITES and preview:
                 layout = arguments if preview.get("truncated") else None
-                info = await asyncio.to_thread(self.files.snapshot, arguments["file_path"], None, layout)
+                info = await asyncio.to_thread(self.files.snapshot, arguments["file_path"], self.task_output, layout)
                 if info:
                     block["file_activity"] = info
             self.calls[identity] = block
         block = self.calls[identity]
         terminal = finished or result is not None or failed
         block["status"] = "failed" if failed else "succeeded" if terminal else "running"
+        if self.task_output and name in FILE_WRITES | {"Bash"}:
+            # Observe only admitted callbacks. A command string is never a file target.
+            self.files.observe(block, self.task_output, command=name == "Bash")
+            if name == "Bash" and block.get("file_activity"):
+                targets = [block.pop("file_activity"), *block.pop("additional_files", [])]
+                attach(block, [item for item in targets if not _PRIVATE_PATH.search(item["path"])])
         if terminal:
+            if ("tool:" + identity in self.events and block.get("file_activity")
+                    and name in FILE_WRITES and not block["arguments"].get("truncated")):
+                block["arguments"] = {"file_path": block["arguments"]["file_path"]}
             block["finished_at"] = int(time.time() * 1000)
             block["result"] = "Failed" if failed else "Completed"
         await self.publish("tool:" + identity, [dict(block)], name + ": " + block["status"])
