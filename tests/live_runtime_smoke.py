@@ -21,7 +21,7 @@ async def main(steer=False, stop=False):
         runtime = Runtime.__new__(Runtime)
         runtime.home, runtime.plugin = root, Path(os.environ["AT_SOURCE"]) / "plugins/teamharness"
         runtime.config, runtime.role = record(), "worker"
-        runtime.model = {"model": "unused", "api_key": "fixture", "url": "http://unused/v1"}
+        runtime.model = {"model": "auto", "api_key": ""}
         runtime.recovery, runtime.matrix = Mock(), Mock()
         runtime.client = Mock()
         runtime.matrix.message_current.return_value = {"execution": {"checkpoint": None}}
@@ -76,36 +76,25 @@ async def main(steer=False, stop=False):
                 controls.append(asyncio.create_task(runtime.control({"key": "stop-key", "event_id": "$stop-live", "room_id": "!dm:test", "input": {
                     "sender": "@human:test", "content": {"body": "停止当前执行", "com.agentteams.control": {
                         "action": "stop", "agent_id": "@worker:test", "run_id": "$native-turn"}}}})))
-        with patch.dict(os.environ, {"QODER_AUTH_MODE": "local", "AGENTTEAMS_CONTROLLER_URL": ""}), \
-                patch("agentteams_qoder.runtime.gateway_options", return_value={"model": "auto", "settings": {}, "env": {}}), \
+        with patch.dict(os.environ, {"AGENTTEAMS_QODER_SUBSCRIPTION": "1", "AGENTTEAMS_CONTROLLER_URL": ""}), \
                 patch.object(WorkerSessions, "load", return_value=view), \
                 patch.object(WorkerSessions, "remember") as remember, \
                 patch.object(WorkerSessions, "usable", return_value=False), \
                 patch("worker_matrix_raw.raw_room_history", return_value=[]), \
                 patch.object(cli, "run", return_value={"ok": True, "task": {"id": "sdk-probe", "status": "assigned"}}), \
                 patch.object(NativeTrace, "model_start", on_model_start):
-            # The opt-in local smoke uses the existing local account. Production
-            # uses the private mounted member profile, never this workstation path.
-            import qoder_agent_sdk
-            original = qoder_agent_sdk.QoderAgentOptions
-            def options(**kwargs):
-                kwargs.pop("env")
-                return original(**kwargs)
-            with patch.object(qoder_agent_sdk, "QoderAgentOptions", side_effect=options), \
-                    patch.object(qoder_agent_sdk.QoderSDKClient, "get_available_models",
-                                 return_value=[{"value": "auto", "isEnabled": True}]):
-                async with asyncio.timeout(90):
-                    try:
-                        answer = await runtime.execute(source, identity)
-                    except asyncio.CancelledError:
-                        if not stop:
-                            raise
-                        answer = "NATIVE_STOP_OK"
-                    except Exception:
-                        if steer:
-                            print(json.dumps({"synthetic_transcript_rows": transcript_rows,
-                                "committed_source_keys": [call.args[0] for call in runtime.matrix.native_committed.call_args_list]}))
+            async with asyncio.timeout(90):
+                try:
+                    answer = await runtime.execute(source, identity)
+                except asyncio.CancelledError:
+                    if not stop:
                         raise
+                    answer = "NATIVE_STOP_OK"
+                except Exception:
+                    if steer:
+                        print(json.dumps({"synthetic_transcript_rows": transcript_rows,
+                            "committed_source_keys": [call.args[0] for call in runtime.matrix.native_committed.call_args_list]}))
+                    raise
         assert answer == ("NATIVE_STOP_OK" if stop else "STEER_LIVE_OK" if steer else "NATIVE_RUNTIME_OK"), answer
         assert runtime.matrix.native_committed.call_count == (2 if steer else 1)
         for control in controls:
@@ -121,7 +110,7 @@ async def main(steer=False, stop=False):
             remember.assert_called_once()
         print({"ok": True, "result": answer, "adapter": "Runtime.execute", "steer": steer, "stop": stop,
                "native_input_commits": runtime.matrix.native_committed.call_count,
-               "controller_and_model_routing": "stubbed; not Higress or end-to-end acceptance"})
+               "controller": "stubbed", "model": "account default"})
 
 
 if __name__ == "__main__":

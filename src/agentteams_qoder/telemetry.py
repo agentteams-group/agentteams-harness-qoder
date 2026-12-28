@@ -27,15 +27,25 @@ class NativeTrace:
             "agentteams.room.id": source["room_id"], "agentteams.telemetry.capture_content": False,
             "agentteams.execution.generation": identity["generation"],
             "agentteams.input.event_ids": json.dumps([source["event_id"]] if source["event_id"].startswith("$") else [])}
-        if identity.get("task_id"):
-            self.attributes["agentteams.task.id"] = identity["task_id"]
+        # Leader turns own a Matrix message. Only Core's admitted phase
+        # context can associate that message with one or more Tasks.
+        review = context.get("review")
+        task_ids = ([identity["task_id"]] if identity.get("task_id") else
+                    [context["completion"]] if context.get("completion") else
+                    [review[0]] if review else context.get("planning") or [])
+        task_ids = list(dict.fromkeys(task_ids))
+        if len(task_ids) == 1:
+            self.attributes["agentteams.task.id"] = task_ids[0]
+        elif task_ids:
+            self.attributes["agentteams.task.ids"] = json.dumps(task_ids)
         worker = os.getenv("AGENTTEAMS_WORKER_NAME", "unknown")
         self.attributes["agentteams.worker.name"] = worker
         team = identity.get("team_id") or context.get("team") or os.getenv("AGENTTEAMS_TEAM_NAME")
         if team:
             self.attributes["agentteams.team.id"] = team
         tags = ["agentteams", "worker-turn", "qoder"]
-        tags.extend(label + ":" + self.attributes["agentteams." + label + ".id"] for label in ("task", "team", "room") if self.attributes.get("agentteams." + label + ".id"))
+        tags.extend("task:" + task for task in task_ids)
+        tags.extend(label + ":" + self.attributes["agentteams." + label + ".id"] for label in ("team", "room") if self.attributes.get("agentteams." + label + ".id"))
         self.attributes.update({"langfuse.user.id": worker, "langfuse.session.id": session, "langfuse.trace.tags": tags})
         coordination = (source["input"].get("content", {}).get("org.agentteams.coordination") or {}).get("channel_meta", {}).get("teamharness_coordination") or {}
         for key in ("id", "kind"):

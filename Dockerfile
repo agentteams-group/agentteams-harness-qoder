@@ -19,9 +19,16 @@ RUN pip install --no-cache-dir /opt/agentteams/qoder \
     && ln -s /opt/agentteams/scripts/lib/mc-wrapper.sh /usr/local/bin/mc
 COPY scripts/entrypoint.sh /opt/agentteams/entrypoint.sh
 ENV PYTHONPATH=/opt/agentteams/scripts/lib
+LABEL io.agentteams.harness.prompt-source="workspace-v1"
 EXPOSE 8088
 COPY health_adapter.py /opt/agentteams/health_adapter.py
 RUN printf '#!/bin/sh\nexec python3 /opt/agentteams/health_adapter.py "$@"\n' > /opt/agentteams/harness-health \
     && chmod 0755 /opt/agentteams/harness-health
 
-ENTRYPOINT ["/usr/bin/tini", "--", "bash", "/opt/agentteams/entrypoint.sh"]
+COPY account.py scripts/run.sh /opt/at/
+RUN chmod -R a+rX /opt/agentteams/scripts/lib /opt/agentteams/plugins/teamharness \
+    && chmod 0644 /opt/agentteams/entrypoint.sh /opt/agentteams/health_adapter.py \
+    && mkdir -p /opt/venv/bin && ln -s /usr/local/bin/python3 /opt/venv/bin/python \
+    && ln -s "$(python3 -c 'import qoder_agent_sdk as q; print(q.__path__[0])')/_bundled/qodercli" /opt/at/qodercli \
+    && test -x /opt/at/qodercli
+ENTRYPOINT ["/usr/bin/tini", "--", "bash", "/opt/at/run.sh"]

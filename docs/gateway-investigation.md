@@ -1,3 +1,5 @@
+> Historical investigation. The custom endpoint route and its diagnostic were removed. Use the official Worker subscription login described in the [README](../README.md).
+
 # Qoder gateway investigation — 2026-11-25
 
 The current failure is before the model endpoint receives a request. It does not demonstrate an OpenAI protocol incompatibility in Higress or that Qoder has no direct-provider transport. There are separate SDK/runtime compatibility, provider-registration and account-access issues.

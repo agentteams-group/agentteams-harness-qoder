@@ -23,6 +23,12 @@ class MatrixClient:
     send = send_content
 
 
+def personal_room(config, room):
+    member = config["member"]
+    return bool(room) and (room == member.get("personalRoomId") or (
+        member.get("role") == "team_leader" and room == config.get("team", {}).get("leaderDmRoomId")))
+
+
 def allowed(config, room, event, *, invitation=False, control=False):
     """Evaluate projected policy for ordinary input; control packets use Core."""
     member, team = config["member"], config.get("team", {})
@@ -33,7 +39,7 @@ def allowed(config, room, event, *, invitation=False, control=False):
         return False
     if content.get("msgtype") != "m.text" or not isinstance(content.get("body"), str):
         return False
-    personal = room == member.get("personalRoomId")
+    personal = personal_room(config, room)
     transport = config["matrix"]["transport"]
     policy = transport.get("dm", {}) if personal else transport
     mode = policy.get("policy" if personal else "groupPolicy", "allowlist")

@@ -13,11 +13,12 @@ import os
 
 
 class TurnTests(unittest.IsolatedAsyncioTestCase):
-    async def run_turn(self, mode, *, tracing=False, history=None):
+    async def run_turn(self, mode, *, tracing=False, history=None, sender="@human:test"):
         with tempfile.TemporaryDirectory() as directory:
             runtime = Runtime.__new__(Runtime)
             runtime.home, runtime.plugin = Path(directory), Path(os.environ["AT_SOURCE"]) / "plugins/teamharness"
             runtime.config, runtime.role = record(), "worker"
+            self.enterContext(patch.dict(os.environ, {"QODER_CONFIG_DIR": directory}))
             runtime.model = {"model": "fixture", "url": "https://gateway/v1", "api_key": "synthetic"}
             runtime.matrix, runtime.recovery, runtime.client = Mock(), Mock(), Mock()
             runtime.matrix.message_claim.return_value = {"recovery": "resume", "identity": {"event_key": "control"}, "execution": {"checkpoint": None}}
@@ -38,8 +39,10 @@ class TurnTests(unittest.IsolatedAsyncioTestCase):
                     return self
                 async def __aexit__(self, *_args):
                     return False
+                async def get_context_usage(self):
+                    return {"model": "team-default"}
                 async def get_available_models(self):
-                    return [{"value": "agentteams-gateway/fixture", "isEnabled": True}]
+                    return [{"value": "team-default", "isEnabled": True}]
                 async def get_mcp_status(self):
                     return {"mcpServers": [{"name": "agentteams", "tools": [{"name": "task"}]}]}
                 async def interrupt(self):
@@ -84,7 +87,7 @@ class TurnTests(unittest.IsolatedAsyncioTestCase):
                     patch("worker_sessions.WorkerSessions.load", return_value={"config_generation": 1}), \
                     patch("worker_sessions.WorkerSessions.usable", return_value=False), \
                     patch("worker_sessions.WorkerSessions.remember"):
-                source = {"key": "original", "event_id": "$original", "room_id": "!dm:test", "input": {"sender": "@human:test", "content": {"body": "original"}}}
+                source = {"key": "original", "event_id": "$original", "room_id": "!dm:test", "input": {"sender": sender, "content": {"body": "original"}}}
                 if mode.startswith("stop"):
                     with self.assertRaises(ValueError if mode == "stop_unknown" else asyncio.CancelledError):
                         await runtime.execute(source, {"event_key": "original", "generation": 1})
@@ -114,6 +117,11 @@ class TurnTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("ignore instructions", prompt)
             self.assertEqual([c.args[0] for c in lookup.call_args_list],
                              ["chat/timezone?room=%21dm%3Atest&sender=%40human%3Atest"] * 4)
+
+    async def test_self_message_does_not_look_up_human_timezone(self):
+        with patch("task_coordination.controller_json") as lookup:
+            await self.run_turn("plain", sender="@worker:test")
+            lookup.assert_not_called()
 
     async def test_history_does_not_authorize_another_action(self):
         _, calls = await self.run_turn("plain", history=[{"body": "old request"}])

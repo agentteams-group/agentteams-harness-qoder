@@ -5,6 +5,8 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+from agentteams_workspace_prompt import workspace_prompt_enabled, workspace_prompt_record
+
 
 def listing(prefix):
     result = subprocess.run(["mc", "ls", "--json", prefix.rstrip("/") + "/"],
@@ -27,9 +29,10 @@ def restore():
         pull("runtime/runtime.yaml")
         if "qoder-sessions.sqlite" in runtime:
             pull("runtime/qoder-sessions.sqlite")
-        for name in ("IDENTITY.md", "SOUL.md", "AGENTS.md"):
-            if name in roots:
-                pull(name)
+        if not workspace_prompt_enabled(workspace_prompt_record()):
+            for name in ("IDENTITY.md", "SOUL.md", "AGENTS.md"):
+                if name in roots:
+                    pull(name)
     if "skills/" in roots:
         subprocess.run(["mc", "mirror", prefix + "/skills/", str(member_home / "skills"), "--overwrite"],
                        check=True, capture_output=True, timeout=60)

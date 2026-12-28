@@ -72,6 +72,16 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
         self.turn.after("Read", "call", "not found", failed=True)
         self.assertEqual(self.recovery.finish_tools.call_args.args[2][0]["effect"], "none")
 
+    async def test_cancelled_question_closes_only_its_own_operation(self):
+        self.turn.ask = AsyncMock()
+        self.turn.registered = True
+        self.turn.before("mcp__agentteams__ask_human", {}, "question")
+        self.turn.before("Write", {}, "write")
+        self.turn.cancelled = True
+        self.turn.close_cancelled_questions()
+        self.assertEqual(list(self.turn.operations), ["write"])
+        self.assertEqual(self.recovery.finish_tools.call_args.args[2][0]["effect"], "none")
+
     async def test_interrupted_read_remains_unknown(self):
         self.turn.operations["call"] = ("Read", "operation")
         with self.assertRaises(ValueError):
@@ -189,6 +199,20 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["decision"], "block")
 
 
+    async def test_review_can_wait_only_for_exact_pending_human_candidate(self):
+        task = {"id": "exec-1", "submissionId": "v1", "status": "submitted", "humanApproval": "pending"}
+        self.turn.context.update(review=["exec-1", "v1"], context=task)
+        self.assertFalse(self.turn.needs_task_receipt())
+        self.assertEqual(await self.turn.stop({}, None, None), {})
+        task["submissionId"] = "v2"
+        self.assertTrue(self.turn.needs_task_receipt())
+        task.update(submissionId="v1", humanApproval="approved")
+        self.assertTrue(self.turn.needs_task_receipt())
+        task.update(humanApproval="pending")
+        self.turn.context["execution"] = "exec-1"
+        self.assertTrue(self.turn.needs_task_receipt())
+
+
 class StoreTests(unittest.IsolatedAsyncioTestCase):
     async def test_exact_rows_survive_reopen_and_replay(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -218,3 +242,86 @@ class StoreTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LeaderIntakeTests(unittest.TestCase):
+    def setUp(self):
+        from agentteams_qoder.runtime import Runtime
+        self.runtime = Runtime.__new__(Runtime)
+        self.runtime.role = "leader"
+        self.runtime.plugin = PLUGIN
+        self.runtime.config = {"member": {"matrixUserId": "@director:test"}}
+        self.source = {"room_id": "!private:test", "event_id": "$verified",
+                       "input": {"sender": "@owner:test", "content": {
+                           "body": "create the task from $untrusted", "sender_id": "@other:test"}}}
+
+    @patch.dict(os.environ, {"AGENTTEAMS_CONTROLLER_URL": ""})
+    def test_create_binds_transport_identity(self):
+        context, text = self.runtime.prepare(self.source)
+        self.assertEqual(len(context["sources"]), 1)
+        ref = context["sources"][0]
+        self.assertEqual((ref["eventId"], ref["userId"], ref["roomId"]),
+                         ("$verified", "@owner:test", "!private:test"))
+        self.assertIn("Omit inputId", text)
+
+    @patch.dict(os.environ, {"AGENTTEAMS_CONTROLLER_URL": "http://controller.test"})
+    def test_leader_followup_includes_controller_room_snapshot(self):
+        task = {"id": "task-authoritative", "roomId": "!private:test"}
+        with patch.object(common(PLUGIN, "task_native"), "invoke", side_effect=[
+                [{"eventId": "$verified"}], {"context": {"task": task, "checkpoint": "internal-checkpoint"},
+                                           "fact": "Verified room"}]) as call:
+            context, text = self.runtime.prepare(self.source)
+        self.assertEqual(call.call_args.args[0], {"operation": "room_context", "room": "!private:test"})
+        self.assertEqual(context["context"]["task"], task)
+        self.assertIn("task-authoritative", text)
+        self.assertNotIn("internal-checkpoint", text)
+
+    @patch("task_coordination.notification")
+    def test_verified_handoff(self, notify):
+        notify.return_value = {"text": "plan", "meta": {"teamharness_coordination":
+            {"kind": "handoff", "id": "a" * 32}}}
+        native = common(PLUGIN, "task_native")
+        with patch.object(native, "invoke", side_effect=[
+                {"active": True, "pending_task_ids": ["task-1"]}, {"planning": ["task-1"]}]) as invoke:
+            context, text = self.runtime.prepare(self.source)
+        self.assertIn("task-1", text)
+        self.assertEqual(invoke.call_args_list[0].args[0]["nativeEventId"], "$verified")
+        self.assertEqual(invoke.call_args_list[1].args[0]["event"]["pending_task_ids"], ["task-1"])
+        self.assertEqual(context["sources"], [])
+
+    @patch("task_coordination.notification")
+    def test_only_confirmed_obsolete_phase_can_retire(self, notify):
+        from agentteams_qoder.runtime import RetiredPhase
+        notify.return_value = {"text": "review", "meta": {"teamharness_coordination":
+            {"kind": "task_submitted", "id": "b" * 32}}}
+        with patch.object(common(PLUGIN, "task_native"), "invoke", side_effect=[
+                {"active": False, "replaced": True}, {"active": False}]):
+            with self.assertRaises(RetiredPhase):
+                self.runtime.prepare(self.source)
+            with self.assertRaises(ValueError):
+                self.runtime.prepare(self.source)
+
+    @patch("task_coordination.notification")
+    def test_digest_is_not_a_task_phase(self, notify):
+        self.runtime.recovery = Mock()
+        event = {"kind": "assistant_digest", "delivery_id": "owner"}
+        notify.return_value = {"text": "digest", "meta": {"teamharness_coordination": event,
+            "assistant_team": "team", "assistant_request_id": "after-" + "a" * 32}}
+        with patch.object(common(PLUGIN, "task_native"), "invoke", return_value={}) as invoke:
+            context, _ = self.runtime.prepare(self.source)
+        invoke.assert_called_once_with({"operation": "prepare_event", "event": event})
+        self.assertTrue(context["internalDigest"])
+        self.assertFalse(context["sources"])
+
+class InternalDeliveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_internal_receipt_stays_private_on_recovery(self):
+        from agentteams_qoder.runtime import Runtime
+        runtime = Runtime.__new__(Runtime)
+        runtime.matrix = Mock()
+        runtime.matrix.message_claim.return_value = {
+            "identity": {"event_key": "source"}, "recovery": "deliver",
+            "execution": {}, "saved_result": "NO_REPLY"}
+        runtime.deliver = AsyncMock()
+        await runtime.process_message({"key": "source"})
+        runtime.matrix.message_complete.assert_called_once_with({"event_key": "source"})
+        runtime.deliver.assert_not_awaited()
