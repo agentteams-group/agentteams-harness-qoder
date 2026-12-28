@@ -20,7 +20,7 @@ from .display import TurnDisplay
 from .digest import Digest, PROMPT as DIGEST_PROMPT
 from .questions import form_answer, form_questions, validate_answers
 from .sessions import SessionStore
-from .transport import MatrixClient, allowed, personal_room
+from .transport import MEDIA_TYPES, MatrixClient, allowed, personal_room
 from .telemetry import NativeTrace, configure
 
 
@@ -269,6 +269,8 @@ class Runtime:
         from task_operation import admit
 
         content = item["input"]["content"]
+        if content.get("msgtype") in MEDIA_TYPES:
+            return False  # A caption cannot approve a tool or cancel a running turn.
         text = re.sub(r"^(?:@\S+\s+)+", "", content["body"].strip())
         verb, _, argument = text.partition(" ")
         wire, answer = content.get("com.agentteams.control"), content.get("com.agentteams.answer")
@@ -399,6 +401,8 @@ class Runtime:
                      "delivery_id": task.get("notifyTxn")}
         else:
             event = None
+            if source["input"]["content"].get("msgtype") in MEDIA_TYPES:
+                text = self.client.attachment_prompt(self.home / "workspace", source)
         if event:
             prepared = common(self.plugin, "task_native").invoke({"operation": "prepare_event", "event": event})
             if prepared.get("ok") is False:
