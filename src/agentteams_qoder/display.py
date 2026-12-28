@@ -3,12 +3,34 @@ import asyncio
 import hashlib
 import json
 import time
+import re
+
+from run_progress import progress_value
+from run_file_activity import FileActivity, attach
+
+from .native import FILE_WRITES
 
 
-try:
-    from run_file_activity import FileActivity
-except ImportError:  # Older Core build contexts
-    FileActivity = None
+_PRIVATE_PATH = re.compile(
+    r"secret|token|cookie|authorization|private[_-]?key|credential|(?:^|/)(?:\.env(?:\.|$)|\.ssh/|id_(?:rsa|ed25519)|\.npmrc|\.netrc)|\.(?:pem|key|p12|pfx)$", re.I)
+_PRIVATE_TEXT = re.compile(
+    r"BEGIN [A-Z0-9 ]*PRIVATE KEY|(?:authorization|password|api[_-]?key|token|secret|credential)[\"']?\s*[:=]|Bearer\s+|https?://qoder\.com/[^\s]*\?", re.I)
+
+
+def tool_preview(name, arguments):
+    # Approval requests and Task receipts have their own private delivery paths.
+    if name not in FILE_WRITES | {"Read"} or not isinstance(arguments, dict):
+        return {}
+    path = arguments.get("file_path")
+    if not isinstance(path, str) or _PRIVATE_PATH.search(path):
+        return {}
+    preview = {"file_path": path}
+    field = {"Write": "content", "Edit": "new_string"}.get(name)
+    if field and isinstance(arguments.get(field), str) and not _PRIVATE_TEXT.search(str(arguments)):
+        preview[field] = arguments[field]
+    return progress_value(preview)
+
+
 
 class TurnDisplay:
     def __init__(self, client, source, *, direct=False, thinking=True, tools=True):
@@ -17,7 +39,8 @@ class TurnDisplay:
         self.events, self.calls, self.fragments = {}, {}, {}
         self.lock = asyncio.Lock()
         self.last_fragment = 0
-        self.files = FileActivity() if FileActivity else None
+        self.files = FileActivity()
+        self.task_output = None
 
     async def publish(self, key, blocks, body):
         async with self.lock:
@@ -30,8 +53,6 @@ class TurnDisplay:
             if key in self.events:
                 content = {**content, "body": "* " + body, "m.new_content": content,
                            "m.relates_to": {"rel_type": "m.replace", "event_id": self.events[key]}}
-                if any(block.get("file_activity") for block in blocks):
-                    content.pop("org.agentteams.run", None)
             sent = await asyncio.to_thread(self.client.send_content, self.source["room_id"], content, txn)
             self.events.setdefault(key, sent)
 
@@ -47,24 +68,34 @@ class TurnDisplay:
                 **({"message_id": message_id} if message_id else {})}},
             "qoder:" + self.source["event_id"] + ":execution:" + status)
 
-    async def tool(self, name, identity, arguments=None, *, result=None, failed=False, finished=False, project=None):
+    async def tool(self, name, identity, arguments=None, *, result=None, failed=False, finished=False):
         if not self.tools or not identity:
             return
-        block = self.calls.setdefault(identity, {"type": "tool_call", "tool_name": name,
-            "tool_call_id": identity, "arguments": arguments or {}, "started_at": int(time.time() * 1000)})
+        if identity not in self.calls:
+            preview = tool_preview(name, arguments)
+            block = {"type": "tool_call", "tool_name": name, "tool_call_id": identity,
+                     "arguments": preview, "started_at": int(time.time() * 1000)}
+            if name in FILE_WRITES and preview:
+                layout = arguments if preview.get("truncated") else None
+                info = await asyncio.to_thread(self.files.snapshot, arguments["file_path"], self.task_output, layout)
+                if info:
+                    block["file_activity"] = info
+            self.calls[identity] = block
+        block = self.calls[identity]
         terminal = finished or result is not None or failed
         block["status"] = "failed" if failed else "succeeded" if terminal else "running"
-        if self.files and not terminal and name in {"Write", "Edit"} and isinstance(arguments, dict) and "file_activity" not in block:
-            activity = await asyncio.to_thread(self.files.snapshot, arguments.get("file_path"), project)
-            if activity:
-                block["file_activity"] = activity
+        if self.task_output and name in FILE_WRITES | {"Bash"}:
+            # Observe only admitted callbacks. A command string is never a file target.
+            self.files.observe(block, self.task_output, command=name == "Bash")
+            if name == "Bash" and block.get("file_activity"):
+                targets = [block.pop("file_activity"), *block.pop("additional_files", [])]
+                attach(block, [item for item in targets if not _PRIVATE_PATH.search(item["path"])])
         if terminal:
-            if block.get("file_activity"):
-                block["arguments"] = {"file_path": block["file_activity"]["path"]}
+            if ("tool:" + identity in self.events and block.get("file_activity")
+                    and name in FILE_WRITES and not block["arguments"].get("truncated")):
+                block["arguments"] = {"file_path": block["arguments"]["file_path"]}
             block["finished_at"] = int(time.time() * 1000)
-            block["result"] = str(result)[:8192]
-        if name in {"Bash", "Write", "Edit"} and hasattr(self.files, "observe"):
-            self.files.observe(block, getattr(self, "task_output", None), command=name == "Bash")
+            block["result"] = "Failed" if failed else "Completed"
         await self.publish("tool:" + identity, [dict(block)], name + ": " + block["status"])
 
     async def message(self, message):

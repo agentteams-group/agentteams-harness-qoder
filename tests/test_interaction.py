@@ -33,6 +33,27 @@ def runtime():
 
 
 class InteractionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_tool_mode_and_server_override(self):
+        from qoder_agent_sdk import PermissionResultAllow
+        instance = runtime()
+        instance.active["native"].context = {}
+        instance.config["desired"] = {"approvalMode": "allow", "mcpServers": [
+            {"name": "private", "approvals": {"tools": "*", "mode": "ask"}},
+            {"name": "public"}]}
+        instance.human_request = AsyncMock(return_value=("approved", None))
+        context = SimpleNamespace(tool_use_id="call", signal=None)
+        for tool in ("Write", "mcp__public__query"):
+            self.assertIsInstance(await instance.permission(tool, {}, context), PermissionResultAllow)
+        instance.human_request.assert_not_awaited()
+        for tool in ("mcp__private__query", "mcp__other__query", "Unknown"):
+            await instance.permission(tool, {}, context)
+            instance.human_request.assert_awaited_once()
+            instance.human_request.reset_mock()
+        instance.config["desired"]["approvalMode"] = "ask"
+        instance.active["native"].context = {"execution": True}
+        await instance.permission("Read", {}, context)
+        instance.human_request.assert_awaited_once()
+
     async def test_generic_approval_has_safe_context_and_resumes_exact_waiter(self):
         instance = runtime()
         task = asyncio.create_task(instance.permission("Bash", {"command": "echo fixture"},

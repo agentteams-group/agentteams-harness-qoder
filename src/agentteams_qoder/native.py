@@ -1,6 +1,7 @@
 """Bind actual Qoder tools to the public Task bridge and operation journal."""
 import asyncio
 import json
+import os
 from pathlib import Path
 
 from .core import common
@@ -99,6 +100,18 @@ class NativeTurn:
             return {}
         if any(self.context.get(key) for key in ("planning", "review", "completion")):
             raise ValueError("This coordination phase permits only the registered public Task tool")
+        if os.getenv("AGENTTEAMS_QODER_SUBSCRIPTION") == "1" and name != ASK_TOOL:
+            if name not in FILE_WRITES | {"Read"}:
+                raise ValueError("Unsupported account tool")
+            roots = [Path(os.environ["TEAMHARNESS_WORKSPACE"]).resolve()]
+            prepared = self.context.get("context") or {}
+            roots.extend(Path(prepared[k]).resolve() for k in ("outputDirectory", "scratchDirectory") if prepared.get(k))
+            if name == "Read":
+                roots.extend(Path(i["directory"]).resolve() for i in prepared.get("inputs", [])
+                             if i.get("readOnly") and i.get("directory"))
+            path = Path(arguments["file_path"])
+            if not path.is_absolute() or not any(path.resolve().is_relative_to(root) for root in roots):
+                raise ValueError("Use a file within your workspace or Task")
         if name == "Bash" and arguments.get("run_in_background"):
             raise ValueError("Background commands require an asynchronous terminal receipt adapter")
         if name in FILE_WRITES and self.context.get("execution"):
@@ -129,7 +142,11 @@ class NativeTurn:
             return
         if call_id not in self.operations or self.operations[call_id][0] != name:
             raise ValueError("Native terminal receipt does not match an admitted tool")
-        if interrupted or (failed and name not in READ_ONLY):
+        question = name == ASK_TOOL and self.registered and self.ask
+        if question and (failed or interrupted):
+            # The in-process question has no file or external tool effect.
+            failed, interrupted = True, False
+        if interrupted or (failed and name not in READ_ONLY and not question):
             raise ValueError("Tool side effects are unknown; retain the operation for verification")
         if name == "Bash" and (not isinstance(response, dict) or response.get("kind") != "completed"
                 or response.get("interrupted") is not False or type(response.get("exitCode")) is not int):
@@ -143,6 +160,13 @@ class NativeTurn:
         else:
             self.matrix.message_finish_tools(self.identity, operation, [result])
         del self.operations[call_id]
+
+    def close_cancelled_questions(self):
+        # The SDK may omit PostToolUse when an interrupt ends a human wait.
+        if self.cancelled and self.registered and self.ask:
+            for call_id, (name, _) in list(self.operations.items()):
+                if name == ASK_TOOL:
+                    self.after(name, call_id, "Question cancelled", failed=True)
 
     def permission_denied(self, name, call_id, reason):
         if call_id in self.denied_before or (name == TASK_TOOL and self.registered):
@@ -192,7 +216,7 @@ class NativeTurn:
                 return {"hookSpecificOutput": {"hookEventName": "PreToolUse",
                     "permissionDecision": "deny", "permissionDecisionReason": str(error)}}
             if self.display:
-                await self.display.tool(name, call_id, event.get("tool_input"), project=event.get("cwd"),
+                await self.display.tool(name, call_id, event.get("tool_input"),
                     result=None if before else event.get("tool_response", event.get("error", event.get("denial_reason", "Completed"))),
                     failed=denied or failed, finished=not before)
             if name == TASK_TOOL and not before and not failed and self.complete:
@@ -200,13 +224,25 @@ class NativeTurn:
                 return {"continue_": False, "stopReason": "Task phase completed"}
             return {}
 
+    def needs_task_receipt(self):
+        # Core opens a new review after the Human decides. The first turn
+        # only presents this precise candidate and must be allowed to end.
+        if any(self.context.get(key) for key in ("execution", "planning", "completion")):
+            return True
+        review = self.context.get("review")
+        if not review:
+            return False
+        task = self.context.get("context") or {}
+        return not (task.get("humanApproval") == "pending" and task.get("status") == "submitted"
+                    and task.get("id") and task.get("submissionId")
+                    and list(review) == [task["id"], task["submissionId"]])
+
     async def stop(self, _event, _call_id, _options):
         if self.cancelled:
             return {}
         if self.operations:
             return {"continue_": False, "stopReason": "An outstanding tool operation requires verification"}
-        scoped = any(self.context.get(key) for key in ("execution", "planning", "review", "completion"))
-        if scoped and not self.complete:
+        if self.needs_task_receipt() and not self.complete:
             await asyncio.to_thread(self.admit)
             return {"decision": "block", "reason": "Finish the admitted phase with your registered public Task tool."}
         return {}

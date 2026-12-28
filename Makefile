@@ -1,4 +1,4 @@
-AT_REF := 94392a5b391e443c4b9957a1abad944f97a500f7
+AT_REF := fb7288ea5dd017117aa9081d6a9dd9722a51dbf0
 AT_CONTEXT ?= https://github.com/agentscope-ai/AgentTeams.git\#$(AT_REF)
 AT_SOURCE ?= ../AgentTeams
 IMAGE ?= agentteams/agentteams-harness-qoder:local

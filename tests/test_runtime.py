@@ -9,8 +9,9 @@ from agentteams_qoder.runtime import Runtime
 from test_config import record
 
 
-class GatewayTests(unittest.IsolatedAsyncioTestCase):
-    async def test_readiness_requires_the_actual_gateway_model_without_running_inference(self):
+@patch.dict(os.environ, {"QODER_CONFIG_DIR": "/tmp/private-profile"})
+class AccountModelTests(unittest.IsolatedAsyncioTestCase):
+    async def test_readiness_requires_the_account_default_without_running_inference(self):
         from qoder_agent_sdk import qodercli_auth
 
         runtime = Runtime.__new__(Runtime)
@@ -19,18 +20,19 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         client = Mock()
         client.__aenter__ = AsyncMock(return_value=client)
         client.__aexit__ = AsyncMock(return_value=False)
+        client.get_context_usage = AsyncMock(return_value={"model": "team-default"})
         client.get_available_models = AsyncMock(return_value=[])
         with patch("qoder_agent_sdk.QoderSDKClient", return_value=client), \
                 patch("agentteams_qoder.runtime.authentication", return_value=qodercli_auth()):
-            with self.assertRaisesRegex(ValueError, "gateway model"):
-                await runtime.check_gateway()
-            self.assertFalse(runtime.gateway_ready)
-            client.get_available_models.return_value = [{"value": "agentteams-gateway/fixture", "isEnabled": True}]
-            await runtime.check_gateway()
-            self.assertTrue(runtime.gateway_ready)
+            with self.assertRaisesRegex(ValueError, "account default model"):
+                await runtime.check_model()
+            self.assertFalse(runtime.model_ready)
+            client.get_available_models.return_value = [{"value": "team-default", "isEnabled": True}]
+            await runtime.check_model()
+            self.assertTrue(runtime.model_ready)
             client.query.assert_not_called()
 
-    async def test_runtime_routes_every_model_policy_purpose_to_direct_gateway(self):
+    async def test_runtime_routes_every_model_policy_purpose_to_account_default(self):
         from qoder_agent_sdk import qodercli_auth
         from qoder_agent_sdk._internal.query import Query
 
@@ -46,6 +48,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         client = Mock()
         client.return_value.__aenter__ = AsyncMock(return_value=client.return_value)
         client.return_value.__aexit__ = AsyncMock(return_value=False)
+        client.return_value.get_context_usage = AsyncMock(return_value={"model": "team-default"})
         client.return_value.get_available_models = AsyncMock(return_value=[])
         client.return_value.query = AsyncMock()
         with patch("worker_sessions.WorkerSessions.load", return_value={"config_generation": 1}), \
@@ -54,15 +57,14 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
                 patch("agentteams_qoder.runtime.instructions", return_value="fixture"), \
                 patch("agentteams_qoder.runtime.authentication", return_value=qodercli_auth()), \
                 patch("qoder_agent_sdk.QoderSDKClient", client):
-            with self.assertRaisesRegex(RuntimeError, "OpenAI-compatible gateway"):
+            with self.assertRaisesRegex(RuntimeError, "account default model"):
                 await runtime.execute({"event_id": "fixture", "room_id": "!dm:test", "input": {"sender": "@human:test", "content": {}}},
                                       {"event_key": "fixture", "generation": 1})
         options = client.call_args.kwargs["options"]
         client.return_value.query.assert_not_awaited()
-        self.assertEqual(options.model, "agentteams-gateway/gateway-model")
-        self.assertEqual(options.settings["providers"]["agentteams-gateway"]["baseUrl"], "https://gateway/v1")
-        self.assertEqual(options.env["QODER_SDK_CUSTOM_BASE_URL_BYOK"], "1")
-        self.assertEqual(options.env["QODER_CONFIG_DIR"], str(runtime.home / ".qoder"))
+        self.assertIsNone(options.model)
+        self.assertEqual(options.settings, {})
+        self.assertEqual(options.env, {"QODER_CONFIG_DIR": "/tmp/private-profile"})
         transport = Mock(write=AsyncMock())
         query = Query(transport, is_streaming_mode=True, resolve_model=options.resolve_model)
         self.addCleanup(query._message_send.close)
@@ -71,7 +73,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             await query._handle_control_request({"request_id": purpose,
                 "request": {"subtype": "get_model_policy", "purpose": purpose}})
             response = json.loads(transport.write.await_args.args[0])["response"]["response"]
-            self.assertEqual(response["model"], options.model)
+            self.assertFalse(response.get("model"))
             self.assertNotIn("custom_model", response)
             self.assertNotIn("fixture-gateway", json.dumps(response))
 

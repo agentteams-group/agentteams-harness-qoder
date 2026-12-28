@@ -12,7 +12,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: agentscope-ai/AgentTeams
-          ref: 94392a5b391e443c4b9957a1abad944f97a500f7
+          ref: fb7288ea5dd017117aa9081d6a9dd9722a51dbf0
           path: core
       - uses: actions/setup-python@v5
         with:
@@ -20,7 +20,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: agentteams-group/agentteams-dashboard
-          ref: 96881f2a2a69a06f616c758b04bbddbec08111b8
+          ref: c93cb41a4b44b87dfce4cfc5cecf56f7f42c4284
           path: dashboard
       - run: python -m pip install -e ./harness
       - run: make -C harness test AT_SOURCE=../core

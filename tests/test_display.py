@@ -31,6 +31,39 @@ class DisplayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(block["file_activity"], {"path": "src/a"})
         self.assertNotIn("new_string", block["arguments"])
 
+
+    async def test_native_task_output_preserves_subdirectory_without_git(self):
+        import tempfile
+        from pathlib import Path
+        client = Mock()
+        client.send_content.return_value = "$start"
+        display = TurnDisplay(client, {"room_id": "!room", "event_id": "$source"})
+        with tempfile.TemporaryDirectory() as root:
+            display.task_output = root
+            await display.tool("Write", "one", {"file_path": str(Path(root, "docs", "actual.md")), "content": "preview"})
+            await display.tool("Write", "one", finished=True)
+        initial = client.send_content.call_args_list[0].args[1]["org.agentteams.run"]["blocks"][0]
+        terminal = client.send_content.call_args.args[1]["m.new_content"]["org.agentteams.run"]["blocks"][0]
+        self.assertEqual(initial["file_activity"]["path"], "docs/actual.md")
+        self.assertEqual(initial["file_activity"], terminal["file_activity"])
+        self.assertEqual(initial["arguments"]["content"], "preview")
+        self.assertNotIn("content", terminal["arguments"])
+
+    async def test_failed_command_and_private_output_are_not_announced(self):
+        import tempfile
+        from pathlib import Path
+        client = Mock()
+        client.send_content.return_value = "$start"
+        display = TurnDisplay(client, {"room_id": "!room", "event_id": "$source"})
+        with tempfile.TemporaryDirectory() as root:
+            display.task_output = root
+            for name, failed in [("failed.md", True), (".env", False), ("credentials.json", False)]:
+                await display.tool("Bash", name, {"command": "example"})
+                Path(root, name).touch()
+                await display.tool("Bash", name, finished=True, failed=failed)
+                block = client.send_content.call_args.args[1]["m.new_content"]["org.agentteams.run"]["blocks"][0]
+                self.assertNotIn("file_activity", block)
+
     async def test_partial_thinking_closes_its_existing_card_when_final_text_arrives(self):
         client = Mock()
         client.send_content.return_value = "$thinking"
@@ -66,3 +99,40 @@ class DisplayTests(unittest.IsolatedAsyncioTestCase):
         await TurnDisplay(client, source).message(message)
         block = client.send_content.call_args.args[1]["org.agentteams.run"]["blocks"][0]
         self.assertEqual(block, {"type": "thinking", "content": "Synthetic reasoning", "isStreaming": False})
+
+    async def test_progress_excludes_private_inputs_and_results_on_both_revisions(self):
+        client = Mock()
+        client.send_content.return_value = "$first"
+        display = TurnDisplay(client, {"room_id": "!room", "event_id": "$source"})
+        for name, args in [
+            ("Write", {"file_path": "/repo/.env.local", "content": "do-not-emit"}),
+            ("Edit", {"file_path": "config.py", "new_string": 'token = "do-not-emit"'}),
+            ("Read", {"file_path": "credentials.json"}),
+            ("mcp__agentteams__task", {"message": "do-not-emit"}),
+        ]:
+            await display.tool(name, name, args)
+            await display.tool(name, name, result="do-not-emit")
+        self.assertNotIn("do-not-emit", str(client.send_content.call_args_list))
+        self.assertNotIn(".env.local", str(client.send_content.call_args_list))
+        self.assertNotIn("credentials.json", str(client.send_content.call_args_list))
+        self.assertEqual(client.send_content.call_count, 8)
+
+    async def test_large_file_preview_keeps_checkout_and_failed_status(self):
+        import json
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        client = Mock()
+        client.send_content.return_value = "$first"
+        display = TurnDisplay(client, {"room_id": "!room", "event_id": "$source"})
+        with tempfile.TemporaryDirectory() as root:
+            subprocess.run(["git", "init", "-q", "-b", "feature", root], check=True)
+            args = {"file_path": str(Path(root) / "mod.py"), "content": "字" * 6000}
+            await display.tool("Write", "edit", args)
+            await display.tool("Write", "edit", failed=True)
+            block = client.send_content.call_args.args[1]["m.new_content"]["org.agentteams.run"]["blocks"][0]
+            self.assertEqual(block["file_activity"]["branch"], "feature")
+            self.assertEqual(block["file_activity"]["path"], "mod.py")
+            self.assertTrue(block["arguments"]["truncated"])
+            self.assertLess(len(json.dumps(block, ensure_ascii=False).encode()), 8192)
+            self.assertEqual(block["status"], "failed")

@@ -44,7 +44,10 @@ CHECK = """
 const fs=require('fs'),path=require('path'),vm=require('vm'),assert=require('assert');
 const ts=require(process.argv[2] || 'typescript'),root=process.argv[1];
 function load(file){const exports={};vm.runInNewContext(ts.transpileModule(fs.readFileSync(path.join(root,file),'utf8'),
-  {compilerOptions:{module:ts.ModuleKind.CommonJS}}).outputText,{exports});return exports;}
+  {compilerOptions:{module:ts.ModuleKind.CommonJS}}).outputText,{exports,require(id){
+    assert.strictEqual(id,'./assistant-control');
+    return load('src/lib/assistant-control.ts');
+  }});return exports;}
 const data=JSON.parse(fs.readFileSync(0,'utf8')),a=load('src/lib/runtime-approval.ts'),
   p=load('src/lib/a2ui/protocol.ts'),e=load('src/lib/direct-execution.ts');
 assert(a.parseRuntimeApproval(data.approval));assert(a.runtimeApprovalPayload(data.approval).structuredReply);
