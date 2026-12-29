@@ -9,6 +9,29 @@ from agentteams_qoder.runtime import Runtime
 from test_config import record
 
 
+class ReplyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_matrix_reply_matches_progress_on_first_delivery_and_recovery(self):
+        for recovery in ("resume", "deliver"):
+            runtime = Runtime.__new__(Runtime)
+            runtime.config = {"member": {"matrixUserId": "@code:test"}}
+            runtime.matrix = Mock()
+            runtime.client = Mock()
+            runtime.classify = Mock(return_value=True)
+            runtime.execute = AsyncMock(return_value="你好")
+            claim = dict(recovery=recovery, identity={}, execution={"checkpoint": {}}, saved_result="你好")
+            runtime.matrix.message_claim.return_value = claim
+            runtime.matrix.message_save_reply.return_value = claim
+            source = dict(key="key", room_id="!team", event_id="$original", input={"content": {"body": "你好"}})
+            with patch("worker_matrix_raw.publish_raw_saved", return_value="$sent") as send:
+                await runtime.process_message(source)
+            content = send.call_args.kwargs["content"]
+            self.assertEqual(content["org.agentteams.run_id"], source["event_id"])
+            self.assertEqual(content["m.relates_to"]["m.in_reply_to"]["event_id"], source["event_id"])
+            self.assertNotIn("org.agentteams.progress_only", content)
+            runtime.matrix.message_delivered.assert_called_once_with({}, "$sent")
+            self.assertEqual(runtime.execute.await_count, int(recovery == "resume"))
+
+
 @patch.dict(os.environ, {"QODER_CONFIG_DIR": "/tmp/private-profile"})
 class AccountModelTests(unittest.IsolatedAsyncioTestCase):
     async def test_readiness_requires_the_account_default_without_running_inference(self):
