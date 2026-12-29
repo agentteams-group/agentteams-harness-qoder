@@ -650,6 +650,10 @@ class Runtime:
             run = run or "recovery:" + identity["task_id"] + ":" + str(identity["generation"])
             content.update({"org.agentteams.run_id": run,
                 "org.agentteams.run": {"version": "1", "run_id": run, "blocks": [{"type": "text", "text": text}]}})
+        elif reply_to and reply_to.startswith("$"):
+            # TurnDisplay uses the source event as its run ID. Group chats have
+            # no direct execution receipt to associate a plain reply with progress.
+            content["org.agentteams.run_id"] = reply_to
         if reply_to and reply_to.startswith("$"):
             content["m.relates_to"] = {"m.in_reply_to": {"event_id": reply_to}}
         event = await asyncio.to_thread(publish_raw_saved, self.client, room, text, execution["checkpoint"],
