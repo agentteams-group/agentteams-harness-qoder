@@ -420,6 +420,8 @@ class Runtime:
             if prepared.get("ok") is False:
                 raise ValueError("Task preparation is not available")
             context.update(prepared)
+            if packet and packet["meta"].get("private_inspection") is True:
+                context["privateInspection"] = True
             if event["kind"] == "assistant_digest":
                 if self.role != "leader":
                     raise ValueError("Only a Leader can handle team reminders")
@@ -451,6 +453,7 @@ class Runtime:
 
         context, text = await asyncio.to_thread(self.prepare, source, recovered=recovered)
         digest = context.pop("internalDigest", None)
+        inspection = context.pop("privateInspection", False)
         kind = "task" if recovered else "message"
         native = NativeTurn(self.plugin, context, recovery=self.recovery, matrix=self.matrix, kind=kind, identity=identity, ask=self.ask)
         await asyncio.to_thread(native.admit)
@@ -464,9 +467,9 @@ class Runtime:
         config_generation = view["config_generation"]
         cache = view.get("cache") or {}
         resume = cache.get("native_ref")
-        if digest or not sessions.usable(view, resume, self.store.digest(resume)):
+        if digest or inspection or not sessions.usable(view, resume, self.store.digest(resume)):
             resume = None
-        if not digest and not resume and not recovered and source["event_id"].startswith("$"):
+        if not digest and not inspection and not resume and not recovered and source["event_id"].startswith("$"):
             from worker_matrix_raw import raw_room_history, room_history_context
             history = await asyncio.to_thread(raw_room_history, self.client, self.matrix,
                 self.config["member"]["matrixUserId"], source["room_id"], source["event_id"],
@@ -482,13 +485,13 @@ class Runtime:
         requester = source["input"]["sender"]
         human = requester if personal_room(self.config, source["room_id"]) and requester not in peers else None
         scoped = any(context.get(key) for key in ("planning", "execution", "review", "completion"))
-        direct = not digest and kind == "message" and human is not None and not scoped
+        direct = not digest and not inspection and kind == "message" and human is not None and not scoped
         policy = self.config.get("desired", {}).get("channels", {}).get("matrix", {})
         display = TurnDisplay(self.client, source, direct=direct, thinking=not scoped and policy.get("show_thinking", True),
                               tools=not policy.get("filter_tool_messages", False))
         if context.get("execution"):
             display.task_output = (context.get("context") or {}).get("outputDirectory")
-        private = digest or (source.get("work") or {}).get("leader_intake")
+        private = digest or inspection or (source.get("work") or {}).get("leader_intake")
         native.display = None if private else display
         active = {"internalDigest": bool(digest), "run": source["event_id"], "room": source["room_id"], "sender": requester,
                   "human": human, "cancelled": False, "kind": kind, "identity": identity,
@@ -625,6 +628,9 @@ class Runtime:
             if digest:
                 await asyncio.to_thread(native.admit)
                 await asyncio.to_thread(digest.finish, answer)
+            elif inspection:
+                from leader_room_input import leader_result
+                answer = leader_result(answer)
             elif view["config_generation"] == config_generation:
                 await asyncio.to_thread(sessions.remember, work, view, identity, session_id,
                                         self.store.digest(session_id), int(time.time()) + 86400)
@@ -714,7 +720,9 @@ class Runtime:
         if answer.strip() == "NO_REPLY":
             await asyncio.to_thread(self.matrix.message_complete, claimed["identity"])
             return
-        event = await self.deliver(source["room_id"], claimed["identity"], saved["execution"], answer, reply_to=source["event_id"])
+        # Private Controller wake events are not chat messages to quote.
+        reply_to = None if source.get("input", {}).get("type") == "org.agentteams.coordination" else source["event_id"]
+        event = await self.deliver(source["room_id"], claimed["identity"], saved["execution"], answer, reply_to=reply_to)
         if event:
             direct = (personal_room(self.config, source["room_id"])
                       and "org.agentteams.coordination" not in source["input"]["content"])

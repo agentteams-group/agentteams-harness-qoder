@@ -13,7 +13,7 @@ import os
 
 
 class TurnTests(unittest.IsolatedAsyncioTestCase):
-    async def run_turn(self, mode, *, tracing=False, history=None, sender="@human:test"):
+    async def run_turn(self, mode, *, tracing=False, history=None, sender="@human:test", inspection=False):
         with tempfile.TemporaryDirectory() as directory:
             runtime = Runtime.__new__(Runtime)
             runtime.home, runtime.plugin = Path(directory), Path(os.environ["AT_SOURCE"]) / "plugins/teamharness"
@@ -28,7 +28,7 @@ class TurnTests(unittest.IsolatedAsyncioTestCase):
                 from opentelemetry.sdk.trace import TracerProvider
                 runtime.telemetry = TracerProvider()
             runtime.store = SessionStore(Path(directory) / "sessions.sqlite")
-            runtime.prepare = Mock(return_value=({"role": "worker"}, "original"))
+            runtime.prepare = Mock(return_value=({"role": "worker", "privateInspection": inspection}, "original"))
             calls = []
 
             class Client:
@@ -93,12 +93,20 @@ class TurnTests(unittest.IsolatedAsyncioTestCase):
                         await runtime.execute(source, {"event_key": "original", "generation": 1})
                 else:
                     result = await runtime.execute(source, {"event_key": "original", "generation": 1})
-                    self.assertEqual(result, "Plain result" if mode == "plain" else "After supplement")
+                    if inspection:
+                        self.assertEqual(result, "NO_REPLY")
+                        runtime.client.send_content.assert_not_called()
+                    else:
+                        self.assertEqual(result, "Plain result" if mode == "plain" else "After supplement")
             self.assertIsNone(runtime.active)
             self.assertIsNone(runtime.store.committed)
             if tracing:
                 runtime.telemetry.shutdown()
             return runtime, calls
+
+    async def test_private_inspection_skips_history_and_does_not_publish_unmarked_turn(self):
+        _, calls = await self.run_turn("plain", history=[{"body": "private old message"}], inspection=True)
+        self.assertNotIn("private old message", calls[0][0])
 
     async def test_current_sender_reporting_timezone_is_refreshed(self):
         with patch("task_coordination.controller_json", side_effect=[
