@@ -105,7 +105,7 @@ def personal_room(config, room):
         member.get("role") == "team_leader" and room == config.get("team", {}).get("leaderDmRoomId")))
 
 
-def allowed(config, room, event, *, invitation=False, control=False):
+def allowed(config, room, event, *, invitation=False, control=False, require_mention=True):
     """Evaluate projected policy for ordinary input; control packets use Core."""
     member, team = config["member"], config.get("team", {})
     if event.get("sender") == member["matrixUserId"]:
@@ -142,7 +142,7 @@ def allowed(config, room, event, *, invitation=False, control=False):
         return False
     # Personal and execution rooms have explicit sender policies. General
     # team rooms require an actual mention to avoid agent reply loops.
-    if not invitation and not personal and not (control and operator):
+    if require_mention and not invitation and not personal and not (control and operator):
         mentions = (content.get("m.mentions") or {}).get("user_ids", [])
         return member["matrixUserId"] in mentions
     return True
